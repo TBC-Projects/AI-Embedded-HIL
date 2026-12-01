@@ -12,7 +12,7 @@ module top (
     output logic [ 6:0] seg       // 7-segment cathodes [A-G]      (W7, R8, V4, U4, V5, W4, V3)
 );
 
-logic busy
+logic busy;
 uart_txattempt ut (
     .clk(clk),
     .rst(btnC),
@@ -32,20 +32,22 @@ always_ff @(posedge clk or posedge rst) begin
     end else if (!busy) begin
         if (charnum == 0)
             data <= "H";
-            else if (charnum == 1)
+        else if (charnum == 1)
             data <= "E";
-            else if (charnum == 2)
+        else if (charnum == 2)
             data <= "L";
-            else if (charnum == 3)
+        else if (charnum == 3)
             data <= "L";
-            else if (charnum == 4)
+        else if (charnum == 4)
             data <= "O";
-            else if (charnum == 5)
+        else if (charnum == 5)
             data <= "\r";
-            else if (charnum == 6)
+        else if (charnum == 6)
             data <= "\n";
 
         charnum <= charnum + 1'b1;
+    end else begin
+        charnum <= '0;
     end
 
 end
