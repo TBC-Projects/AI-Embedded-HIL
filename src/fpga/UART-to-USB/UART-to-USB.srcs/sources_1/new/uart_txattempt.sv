@@ -11,7 +11,7 @@ module uart_tx #(
 );
 
     logic [10:0] frame;
-    logic [7:0] counter;
+    logic [13:0] counter;
     logic [7:0] bit_index;
 
     // https://easyfpga.blog/posts/uart-implementation-ep5/
@@ -42,38 +42,50 @@ module uart_tx #(
     assign tx = frame[0]; // tx takes the LSB of the frame
 endmodule
 
+`timescale 1 ns / 1ps
+module tb_uart_tx;
+    logic clk;
+    logic rst;
+    logic start;
+    logic [7:0] data;
+    logic tx;
+    logic busy;
 
-module top (
-    output logic [7:0] data,
-    input logic clk,
-    input logic busy,
-    input logic rst
-);
 
-logic charnum;
+    uart_tx #(
+        .CLK_FREQ(100_000_000),
+        .BD_RATE(115_200)
+    ) dut (
+        .clk(clk),
+        .rst(rst),
+        .start(start),
+        .data(data),
+        .tx(tx),
+        .busy(busy)
+    );
 
-always_ff @(posedge clk or posedge rst) begin
-    if (rst) begin
-        charnum <= '0;
-    end else if (!busy) begin
-        if (charnum == 0)
-            data <= "H";
-            else if (charnum == 1)
-            data <= "E";
-            else if (charnum == 2)
-            data <= "L";
-            else if (charnum == 3)
-            data <= "L";
-            else if (charnum == 4)
-            data <= "O";
-            else if (charnum == 5)
-            data <= "\r";
-            else if (charnum == 6)
-            data <= "\n";
+    initial clk = 1'b0;
+    always #5 clk = ~clk;
 
-        charnum <= charnum + 1'b1;
+    initial begin
+        rst = 1'b1;
+        start = 1'b0;
+        data = 8'h00;
+
+        repeat (2) @(posedge clk);
+
+        rst = 1'b0;
+
+        @(posedge clk);
+        data = "H";
+        start = 1'b1;
+
+        @(posedge clk);
+
+        start = 1'b0;
+
+        #200;
+        $finish;
     end
-
-end
 
 endmodule
