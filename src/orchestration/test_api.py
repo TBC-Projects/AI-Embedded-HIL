@@ -66,12 +66,14 @@ def fake_file_model(operations):
         assert set(llm_request.tools_dict) == {
             "ReadFile", "WriteFile", "EditFile", "list_directory", "compile_firmware", "run_qemu", "flash_firmware",
         }  # In particular, shell execution must not be offered to the model.
-        results = [
-            part.function_response
-            for content in llm_request.contents
-            for part in content.parts or []
-            if part.function_response
-        ]
+        # Count only this turn's tool results: a follow-up turn in the same run also
+        # carries the earlier turns' results in its history.
+        current_turn = []
+        for content in llm_request.contents:
+            if content.role == "user" and any(part.text for part in content.parts or []):
+                current_turn = []          # a new user message starts a new turn
+            current_turn.extend(part for part in content.parts or [] if part.function_response)
+        results = [part.function_response for part in current_turn]
         if len(results) == len(operations):
             yield LlmResponse(content=types.Content(role="model", parts=[
                 types.Part(text="File operations finished. Flashing is simulated."),
@@ -97,13 +99,16 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.workspace_root = Path(temporary.name) / "workspace"
-        root_patch = patch("src.orchestration.main.WORKSPACE_ROOT", self.workspace_root)
+        self.root = Path(temporary.name)
+        root_patch = patch("src.orchestration.main.WORKSPACE_ROOT", self.root / "legacy-workspace")
         root_patch.start()
         self.addCleanup(root_patch.stop)
-        data_patch = patch("src.orchestration.main.DATA_DIR", self.workspace_root.parent / "data")
+        data_patch = patch("src.orchestration.main.DATA_DIR", self.root / "data")
         data_patch.start()
         self.addCleanup(data_patch.stop)
+        runs_patch = patch("src.orchestration.runs.RUNS_ROOT", self.root / "runs")
+        runs_patch.start()
+        self.addCleanup(runs_patch.stop)
         self.real_build = firmware_build.run
 
         def test_build(project):
@@ -124,11 +129,22 @@ class ApiTests(unittest.TestCase):
         self.environment = patch.dict("os.environ", {"GOOGLE_API_KEY": "offline-test-key"})
         self.environment.start()
         self.addCleanup(self.environment.stop)
+        # Every test works inside one named run, like a dashboard conversation.
+        run = self.client.post("/chats", json={"creator": "Tester", "description": "api test"})
+        self.assertEqual(run.status_code, 201, run.text)
+        self.chat_id, self.run_name = run.json()["id"], run.json()["run_name"]
+        self.workspace_root = self.root / "runs" / self.run_name / "workspace"
+
+    TASK = "Compile the prepared firmware, flash it if the build succeeds, and tell me what happened."
 
     def submit(self):
+        """A follow-up turn in this test's run: same files, same agent memory."""
+        return self.client.post("/tasks", json={"task": self.TASK, "chat_id": self.chat_id})
+
+    def submit_new_run(self, description="another run"):
+        """A brand-new run: its own folder, files, and agent memory."""
         return self.client.post("/tasks", json={
-            "task": "Compile the prepared firmware, flash it if the build succeeds, and tell me what happened.",
-        })
+            "task": self.TASK, "creator": "Tester", "description": description})
 
     def test_health(self):
         response = self.client.get("/health")
@@ -168,12 +184,18 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([result["status"] for result in results], ["error", "success", "error", "success"])
         self.assertEqual([result["simulated"] for result in results], [True, False, True, True])
 
-    def test_new_task_gets_fresh_session_and_build(self):
+    def test_new_run_gets_fresh_session_workspace_and_build(self):
         with patch(MODEL_METHOD, fake_model()):
-            first, second = self.submit().json(), self.submit().json()
+            first, second = self.submit_new_run("first").json(), self.submit_new_run("second").json()
         self.assertNotEqual(first["session_id"], second["session_id"])
-        self.assertEqual(first["workspace"], second["workspace"])
+        self.assertNotEqual(first["workspace"], second["workspace"])   # each run has its own files
         self.assertNotEqual(first["tool_events"][1]["result"]["artifact_id"], second["tool_events"][1]["result"]["artifact_id"])
+
+    def test_new_task_without_run_name_is_rejected(self):
+        for body in ({"task": "Hi"}, {"task": "Hi", "creator": "Tester"}, {"task": "Hi", "description": "x"},
+                     {"task": "Hi", "creator": "!!!", "description": "x"}):
+            response = self.client.post("/tasks", json=body)
+            self.assertEqual(response.status_code, 422, body)
 
     def test_provider_error_is_not_reported_as_success(self):
         async def broken_model(model, llm_request, stream=False):
@@ -236,7 +258,7 @@ class ApiTests(unittest.TestCase):
         ])):
             second = self.submit()
         self.assertEqual(second.status_code, 200, second.text)
-        self.assertNotEqual(first.json()["session_id"], second.json()["session_id"])
+        self.assertEqual(first.json()["session_id"], second.json()["session_id"])   # same run
         self.assertEqual(first.json()["workspace"], second.json()["workspace"])
         results = [event["result"] for event in second.json()["tool_events"] if event["type"] == "tool_result"]
         self.assertIn("return 0", results[0]["content"])
@@ -273,7 +295,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn("return 0", results[2]["content"])
 
     def test_directory_listing_rejects_escape_links_missing_and_file_paths(self):
-        self.workspace_root.mkdir()
+        self.workspace_root.mkdir(exist_ok=True)
         (self.workspace_root / "file.c").write_text("test")
         (self.workspace_root / "outside-link").symlink_to(self.workspace_root.parent, target_is_directory=True)
         operations = [("list_directory", {"path": path}) for path in (
@@ -286,7 +308,7 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(all(result["status"] == "error" for result in results))
 
     def test_directory_listing_handles_empty_and_truncated_directories(self):
-        self.workspace_root.mkdir()
+        self.workspace_root.mkdir(exist_ok=True)
         with patch(MODEL_METHOD, fake_file_model([("list_directory", {})])):
             empty = self.submit().json()["tool_events"][1]["result"]
         self.assertEqual(empty["entries"], [])
@@ -435,7 +457,7 @@ class ApiTests(unittest.TestCase):
             "execution_status": "observation_complete", "uart_output": "HIL:BOOT\nHello\nHIL:DONE\n",
             "qemu_errors": "", "stopped_by": "observation_limit",
         })):
-            response = self.client.post(f"/tasks/stream?run_id={run_id}", json={"task": "Compile and observe"})
+            response = self.client.post(f"/tasks/stream?run_id={run_id}", json={"task": "Compile and observe", "chat_id": self.chat_id})
         self.assertEqual(response.status_code, 200, response.text)
         events = [json.loads(line) for line in response.text.splitlines()]
         self.assertTrue(all(event["run_id"] == run_id for event in events))

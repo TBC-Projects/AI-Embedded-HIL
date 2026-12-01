@@ -25,6 +25,8 @@ class StreamTests(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = TemporaryDirectory()
         cls.data_patch = patch.object(main, 'DATA_DIR', Path(cls.directory.name))
+        cls.runs_patch = patch.object(main.run_history, 'RUNS_ROOT', Path(cls.directory.name) / 'runs')
+        cls.runs_patch.start()
         cls.data_patch.start()
         cls.socket = socket.socket()
         cls.socket.bind(('127.0.0.1', 0))
@@ -44,6 +46,7 @@ class StreamTests(unittest.TestCase):
         cls.thread.join(timeout=5)
         cls.socket.close()
         cls.data_patch.stop()
+        cls.runs_patch.stop()
         cls.directory.cleanup()
 
     def setUp(self):
@@ -65,7 +68,7 @@ class StreamTests(unittest.TestCase):
             return {'session_id': run_id, 'model': 'offline', 'workspace': '/tmp', 'final_response': 'Hello'}
 
         with patch.object(main, 'run_agent_loop', agent):
-            with self.client.stream('POST', f'/tasks/stream?run_id={run_id}', json={'task': 'Hello'}) as response:
+            with self.client.stream('POST', f'/tasks/stream?run_id={run_id}', json={'task': 'Hello', 'creator': 'Tester', 'description': 'stream test'}) as response:
                 self.assertEqual(response.status_code, 200)
                 lines = response.iter_lines()
                 # This arrives while the producer is deliberately blocked.
@@ -75,7 +78,7 @@ class StreamTests(unittest.TestCase):
                 active = self.client.get('/chats').json()['active_run']
                 self.assertEqual(active, {'run_id': run_id, 'chat_id': chat_id})
                 self.assertEqual(self.client.delete(f'/chats/{chat_id}').status_code, 409)
-                other_chat = self.client.post('/chats').json()['id']
+                other_chat = self.client.post('/chats', json={'creator': 'Tester', 'description': 'other'}).json()['id']
                 conflict = self.client.post('/tasks', json={'task': 'Second request'})
                 self.assertEqual(conflict.status_code, 409)
                 conflict = self.client.post('/tasks', json={'task': 'Other chat', 'chat_id': other_chat})
@@ -100,7 +103,7 @@ class StreamTests(unittest.TestCase):
                 cleaned.set()
 
         with patch.object(main, 'run_agent_loop', agent):
-            with self.client.stream('POST', f'/tasks/stream?run_id={run_id}', json={'task': 'Observe'}) as response:
+            with self.client.stream('POST', f'/tasks/stream?run_id={run_id}', json={'task': 'Observe', 'creator': 'Tester', 'description': 'stream test'}) as response:
                 lines = response.iter_lines()
                 first = json.loads(next(lines))
                 self.assertEqual(first['message'], 'Observing')
@@ -129,7 +132,7 @@ class StreamTests(unittest.TestCase):
                 cleaned.set()
 
         with patch.object(main, 'run_agent_loop', agent):
-            with self.client.stream('POST', f'/tasks/stream?run_id={run_id}', json={'task': 'Hello'}) as response:
+            with self.client.stream('POST', f'/tasks/stream?run_id={run_id}', json={'task': 'Hello', 'creator': 'Tester', 'description': 'stream test'}) as response:
                 self.assertEqual(json.loads(next(response.iter_lines()))['message'], 'Waiting')
             self.assertTrue(cleaned.wait(timeout=3), 'Disconnect did not clean up the active run')
             # Resource cleanup happens just before the durable stopped log is saved.
