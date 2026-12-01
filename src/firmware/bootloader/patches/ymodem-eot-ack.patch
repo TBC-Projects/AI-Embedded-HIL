@@ -1,0 +1,13 @@
+diff --git a/common/xyzModem.c b/common/xyzModem.c
+index f10da6f20d8..3d8b523c261 100644
+--- a/common/xyzModem.c
++++ b/common/xyzModem.c
+@@ -305,7 +305,7 @@ xyzModem_get_hdr (void)
+ 	      /* EOT only supported if no noise */
+ 	      if (hdr_chars == 1)
+ 		{
+-		  CYGACC_COMM_IF_PUTC (*xyz.__chan, ACK);
++		  // CYGACC_COMM_IF_PUTC (*xyz.__chan, ACK);
+ 		  ZM_DEBUG (zm_dprintf ("ACK on EOT #%d\n", __LINE__));
+ 		  ZM_DEBUG (zm_dump (__LINE__));
+ 		  return xyzModem_eof;
