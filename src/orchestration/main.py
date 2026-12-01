@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import compiler as firmware_build
 from . import qemu as firmware_qemu
+from . import runs as run_history
 from .history import ChatStore
 
 # This demo uses the Gemini API with GOOGLE_API_KEY, rather than Vertex AI.
@@ -61,6 +62,113 @@ def session_service() -> SqliteSessionService:
     return SqliteSessionService(db_path=str(get_store().path))
 
 
+# --- shared run folders (see runs.py) -------------------------------------------
+
+def new_run_chat(creator: str, description: str, continued_from: str | None = None) -> dict:
+    """Create a run folder (runs/<name>_<time>_<description>/) and its local conversation."""
+    chat_id = str(uuid4())
+    try:
+        info = run_history.create_run(creator, description, chat_id=chat_id, model=MODEL,
+                                      continued_from=continued_from)
+    except run_history.RunError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {**get_store().create_chat(title=description.strip(), run_name=info["run_id"],
+                                       chat_id=chat_id), "run": info}
+
+
+def run_folder_of(chat_id: str) -> Path | None:
+    """The run folder of a conversation, or None for older chats made before run folders."""
+    chat = get_store().get_chat(chat_id)
+    if not chat or not chat.get("run_name"):
+        return None
+    try:
+        return run_history.run_dir(chat["run_name"])
+    except run_history.RunError:
+        return None
+
+
+async def save_turn_to_run(chat_id: str, turn_id: str) -> None:
+    """After every turn: add it to conversation.jsonl, save the agent's memory, update run.json."""
+    folder = run_folder_of(chat_id)
+    if folder is None:
+        return
+    chat = get_store().get_chat(chat_id)
+    turn = next((run for run in chat["runs"] if run["run_id"] == turn_id), None)
+    if turn is None:
+        return
+    run_history.append_turn(folder.name, {
+        "turn_id": turn_id, "task": turn["task"], "created_at": turn["created_at"],
+        "outcome": turn["outcome"], "result": turn["result"], "logs": turn["logs"],
+    })
+    session = await session_service().get_session(
+        app_name=APP_NAME, user_id="local_user", session_id=chat_id)
+    if session is not None:
+        run_history.save_session(folder.name, [
+            json.loads(redact(event.model_dump_json(exclude_none=True))) for event in session.events])
+    run_history.update_run(folder.name, status=turn["outcome"], turns=len(chat["runs"]))
+
+
+async def restore_session(chat_id: str, run_name: str) -> None:
+    """Replace this computer's agent memory for a chat with the run folder's session.json."""
+    service = session_service()
+    if await service.get_session(app_name=APP_NAME, user_id="local_user", session_id=chat_id):
+        await service.delete_session(app_name=APP_NAME, user_id="local_user", session_id=chat_id)
+    session = await service.create_session(app_name=APP_NAME, user_id="local_user", session_id=chat_id)
+    for data in run_history.load_session(run_name):
+        await service.append_event(session, Event.model_validate(data))
+
+
+async def sync_with_runs() -> None:
+    """Make this computer's chat list match runs/, which is the source of truth.
+
+    - A run folder that is gone (deleted, or removed by git pull): its chat is removed.
+    - A run folder with no chat here (pulled from GitHub): added as a read-only chat
+      with its full history and the agent's memory. Continue it to make your own copy.
+    - A run folder with turns this computer hasn't seen (e.g. you continued it on
+      another computer and pushed): the new turns and the agent's memory are imported.
+    The conversation that is running right now is never touched.
+    """
+    store = get_store()
+    busy = active_chat_id if active_run is not None and not active_run.done() else None
+    folders = {info["run_id"]: info for info in run_history.list_runs()}
+    linked = {}
+    for chat in store.list_chats():
+        name = chat.get("run_name")
+        if not name:
+            continue                      # older chats made before run folders
+        if name in folders:
+            linked[name] = chat
+        elif chat["id"] != busy:
+            await session_service().delete_session(app_name=APP_NAME, user_id="local_user", session_id=chat["id"])
+            store.delete_chat(chat["id"])
+    for name, info in folders.items():
+        chat = linked.get(name)
+        try:
+            if chat is None:
+                chat = store.create_chat(title=info.get("description") or name, run_name=name,
+                                         origin="pulled", created_at=info.get("created_at"))
+                known, fresh = set(), True
+            elif chat["id"] == busy:
+                continue
+            else:
+                known, fresh = store.turn_ids(chat["id"]), False
+                if info.get("turns", 0) <= len(known):
+                    continue              # nothing new in this folder
+            new_turns = [turn for turn in run_history.read_turns(name) if turn["turn_id"] not in known]
+            for turn in new_turns:
+                store.import_turn(chat["id"], turn)
+            if fresh or new_turns:
+                await restore_session(chat["id"], name)
+        except Exception as error:  # noqa: BLE001  one broken folder must not hide the others
+            print(f"Could not sync run {name} ({type(error).__name__}: {error}).", flush=True)
+
+
+def pulled_run_error(chat: dict) -> HTTPException:
+    return HTTPException(status_code=409, detail=(
+        f"This run came from GitHub ({chat.get('run_name')}). Continue it in Shared runs "
+        "to make your own copy; the original stays unchanged."))
+
+
 def redact(text: str) -> str:
     for name in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
         secret = os.environ.get(name)
@@ -89,11 +197,22 @@ def start_run(request, run_id, emit=None):
     if active_run is not None and not active_run.done():
         raise HTTPException(status_code=409, detail="Another run is active. Stop it or wait for it to finish.")
     store = get_store()
-    chat_id = str(request.chat_id) if request.chat_id else store.create_chat()["id"]
-    if store.get_chat(chat_id) is None:
+    if request.chat_id:
+        chat_id = str(request.chat_id)
+    elif request.creator and request.description:
+        chat_id = new_run_chat(request.creator, request.description)["id"]
+    else:
+        raise HTTPException(status_code=422, detail="Enter your name and a short description to start a new run.")
+    chat = store.get_chat(chat_id)
+    if chat is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
+    if chat.get("origin") == "pulled":
+        raise pulled_run_error(chat)
     request = request.model_copy(update={"chat_id": UUID(chat_id), "task": redact(request.task)})
     store.start_run(chat_id, run_id, request.task)
+    folder = run_folder_of(chat_id)
+    if folder is not None:
+        run_history.update_run(folder.name, status="running")
 
     def record(event):
         event = json.loads(redact(json.dumps({**event, "chat_id": chat_id})))
@@ -101,23 +220,34 @@ def start_run(request, run_id, emit=None):
         if emit:
             emit(saved)
 
+    async def save_to_run_folder():
+        # Never let a problem writing the run folder hide the turn's real outcome.
+        try:
+            await save_turn_to_run(chat_id, run_id)
+        except Exception as error:  # noqa: BLE001
+            print(f"Could not update the run folder ({type(error).__name__}: {error}).", flush=True)
+
     async def execute():
         try:
             result = await run_agent_loop(request, emit=record, run_id=run_id)
             result = json.loads(redact(json.dumps({**result, "chat_id": chat_id, "run_id": run_id})))
             store.finish_run(run_id, "completed", result)
+            await save_to_run_folder()
             return result
         except asyncio.CancelledError:
             record({"type": "log", "run_id": run_id,
                     "timestamp": datetime.now(timezone.utc).isoformat(), "source": "Backend",
                     "message": "Run stopped; resources released."})
             store.finish_run(run_id, "stopped")
+            with CancelScope(shield=True):
+                await save_to_run_folder()
             raise
         except Exception as error:
             record({"type": "log", "run_id": run_id,
                     "timestamp": datetime.now(timezone.utc).isoformat(), "source": "Error",
                     "message": error_detail(error)})
             store.finish_run(run_id, "failed")
+            await save_to_run_folder()
             raise
 
     active_run_id = run_id
@@ -129,6 +259,9 @@ def start_run(request, run_id, emit=None):
 class TaskRequest(BaseModel):
     task: str = Field(min_length=1, max_length=10000)
     chat_id: UUID | None = None
+    # Needed only when this request starts a new run (no chat_id).
+    creator: str | None = Field(default=None, max_length=60)
+    description: str | None = Field(default=None, max_length=200)
 
     @field_validator("task")
     @classmethod
@@ -138,6 +271,21 @@ class TaskRequest(BaseModel):
         return value.strip()
 
 
+class NewRunRequest(BaseModel):
+    """Typed in the dashboard every time a run is started; nothing is remembered."""
+    creator: str = Field(min_length=1, max_length=60)
+    description: str = Field(min_length=1, max_length=200)
+
+
+class ContinueRunRequest(BaseModel):
+    creator: str = Field(min_length=1, max_length=60)
+    description: str | None = Field(default=None, max_length=200)
+
+
+class PushRunRequest(BaseModel):
+    creator: str = Field(min_length=1, max_length=60)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -145,14 +293,16 @@ def health() -> dict[str, str]:
 
 @app.get("/chats")
 async def list_chats():
+    await sync_with_runs()
     return {"chats": get_store().list_chats(),
             "active_run": {"run_id": active_run_id, "chat_id": active_chat_id}
             if active_run is not None and not active_run.done() else None}
 
 
 @app.post("/chats", status_code=201)
-async def create_chat():
-    return {**get_store().create_chat(), "runs": []}
+async def create_chat(request: NewRunRequest):
+    """Start a new run: creates runs/<name>_<YYYYMMDD-HHMM>_<description>/ and its conversation."""
+    return {**new_run_chat(request.creator, request.description), "runs": []}
 
 
 @app.get("/chats/{chat_id}")
@@ -167,11 +317,102 @@ async def get_chat(chat_id: UUID):
 async def delete_chat(chat_id: UUID):
     if str(chat_id) == active_chat_id and active_run is not None and not active_run.done():
         raise HTTPException(status_code=409, detail="Stop this conversation's run before deleting it.")
-    if get_store().get_chat(str(chat_id)) is None:
+    chat = get_store().get_chat(str(chat_id))
+    if chat is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
+    if chat.get("origin") == "pulled":
+        raise HTTPException(status_code=409, detail=(
+            "This run came from GitHub, so git manages it. It disappears here when it is "
+            "removed from the repository and you pull."))
+    folder = run_folder_of(str(chat_id))
     await session_service().delete_session(app_name=APP_NAME, user_id="local_user", session_id=str(chat_id))
     get_store().delete_chat(str(chat_id))
-    return {"message": "Conversation deleted. Workspace files were kept."}
+    if folder is None:
+        return {"message": "Conversation deleted. Its files in the old shared workspace were kept."}
+    # runs/ is the source of truth: keeping the folder would bring the chat back on the next sync.
+    shutil.rmtree(folder)
+    return {"message": f"Run {folder.name} deleted: its conversation and its folder in runs/. "
+                       f"If it was already pushed, git shows the deletion (undo with git restore runs/{folder.name})."}
+
+
+# --- shared runs: list, view, continue, push ---------------------------------------
+
+def run_error(error: run_history.RunError) -> HTTPException:
+    return HTTPException(status_code=422, detail=str(error))
+
+
+def active_run_name() -> str | None:
+    if active_run is None or active_run.done() or active_chat_id is None:
+        return None
+    chat = get_store().get_chat(active_chat_id)
+    return chat.get("run_name") if chat else None
+
+
+@app.get("/runs")
+async def list_runs():
+    """Every run in runs/ on this computer: yours and the ones pulled from GitHub."""
+    await sync_with_runs()
+    store, running = get_store(), active_run_name()
+    runs = []
+    for info in run_history.list_runs():
+        chat = store.chat_for_run(info["run_id"])
+        runs.append({**info, "local_chat_id": chat["id"] if chat else None,
+                     "origin": chat["origin"] if chat else None,
+                     "active": info["run_id"] == running})
+    return {"runs": runs}
+
+
+@app.get("/runs/{name}")
+async def get_run(name: str):
+    try:
+        return {**run_history.read_run(name), "turns": run_history.read_turns(name)}
+    except run_history.RunError as error:
+        raise run_error(error) from error
+
+
+@app.post("/runs/{name}/continue", status_code=201)
+async def continue_run(name: str, request: ContinueRunRequest):
+    """Continue any run (yours or a teammate's) as a NEW run that keeps the original untouched.
+
+    Copies the original's files, its turns (so the dashboard shows the history), and the
+    agent's memory (session.json), so the agent remembers the whole conversation.
+    """
+    try:
+        source = run_history.read_run(name)
+        turns = run_history.read_turns(name)
+        events = run_history.load_session(name)
+    except run_history.RunError as error:
+        raise run_error(error) from error
+    description = request.description
+    if not description or not description.strip():
+        words = run_history.clean_description(source["description"]).split("-")
+        description = " ".join(words[:run_history.MAX_DESCRIPTION_WORDS - 1] + ["cont"])
+    chat = new_run_chat(request.creator, description, continued_from=name)
+    new_name, store = chat["run_name"], get_store()
+    run_history.copy_workspace(name, new_name)
+    for turn in turns:
+        # New turn IDs: the original's IDs may already exist in this computer's history.
+        copy = {**turn, "turn_id": uuid4().hex, "imported_from": name}
+        store.import_turn(chat["id"], copy)
+        run_history.append_turn(new_name, copy)
+    service = session_service()
+    session = await service.create_session(app_name=APP_NAME, user_id="local_user", session_id=chat["id"])
+    for data in events:
+        await service.append_event(session, Event.model_validate(data))
+    run_history.save_session(new_name, events)
+    info = run_history.update_run(new_name, turns=len(turns))
+    return {**store.get_chat(chat["id"]), "run": info}
+
+
+@app.post("/runs/{name}/push")
+async def push_run(name: str, request: PushRunRequest):
+    """Commit only this run's folder on the current branch and push it to GitHub."""
+    if name == active_run_name():
+        raise HTTPException(status_code=409, detail="This run is still working. Push it after it finishes.")
+    try:
+        return await asyncio.to_thread(run_history.push_run, name, request.creator)
+    except run_history.RunError as error:
+        raise run_error(error) from error
 
 
 @app.post("/tasks")
@@ -271,10 +512,11 @@ async def run_agent_loop(task: TaskRequest, emit=None, run_id=None) -> dict:
             log(f"Still active; current stage: {phase}. This is a local waiting update.")
 
     log("Task accepted. Creating agent and runner; compilation is REAL, flashing is SIMULATED.")
-    # An explicit directory keeps generated files after ADK closes the environment.
-    # Every task shares this directory so later requests can revise existing files.
-    # Session IDs still identify conversations, but are not used as folder names.
-    workspace = WORKSPACE_ROOT
+    # Each run has its own folder (runs/<run_name>/workspace), so runs never overwrite
+    # each other's files and the folder can be shared through git. Conversations made
+    # before run folders existed keep using the old shared workspace.
+    run_folder = run_folder_of(str(task.chat_id)) if task.chat_id else None
+    workspace = run_folder / "workspace" if run_folder else WORKSPACE_ROOT
     workspace.mkdir(parents=True, exist_ok=True)
     log(f"Local file workspace: {workspace}. File writes are REAL.")
     file_toolset = EnvironmentToolset(
@@ -369,6 +611,9 @@ async def run_agent_loop(task: TaskRequest, emit=None, run_id=None) -> dict:
             phase = phase_before_build
 
         log(f"Build {'succeeded' if result.ok else 'failed'}: {result.summary}", "Build")
+        if run_folder is not None:
+            with suppress(OSError):   # keep a copy in build/<project>/ for the shared run history
+                run_history.save_build(run_folder, project, workspace)
         if result.ok:
             built_artifact = f"firmware-{uuid4().hex}"
             built_elf = Path(result.artifacts["elf"])
@@ -404,6 +649,13 @@ async def run_agent_loop(task: TaskRequest, emit=None, run_id=None) -> dict:
         finally:
             phase = previous_phase
         log(f"QEMU observation ended: {result['execution_status']}.")
+        if run_folder is not None:
+            with suppress(OSError):   # keep the UART log in test/ for the shared run history
+                run_history.save_qemu_log(run_folder, redact(
+                    f"artifact_id: {artifact_id}\nduration_seconds: {duration_seconds}\n"
+                    f"execution_status: {result.get('execution_status')}\n\n"
+                    f"--- UART output ---\n{result.get('uart_output') or ''}\n"
+                    f"--- QEMU errors ---\n{result.get('qemu_errors') or ''}\n"))
         return {"artifact_id": artifact_id, **result}
 
     def flash_firmware(artifact_id: str) -> dict:
@@ -432,9 +684,10 @@ async def run_agent_loop(task: TaskRequest, emit=None, run_id=None) -> dict:
         instruction=(
             "You generate and compile bare-metal C firmware for Raspberry Pi Zero W. "
             f"Your local workspace is {workspace}. "
-            "Files persist across tasks and ALL conversations in one shared workspace. "
-            "An older conversation may describe files that have since changed; read "
-            "the current files before revising them. Artifact IDs are valid only in "
+            "This workspace belongs to this run only; its files persist across the "
+            "turns of this conversation. If this run continues an earlier one, the "
+            "earlier run's files were copied here. Read the current files before "
+            "revising them. Artifact IDs are valid only in "
             "the current turn: recompile before QEMU/flash in a follow-up. "
             "Use list_directory('.') to discover existing projects, then list their "
             "subdirectories and read relevant source files. Directory listings are "
