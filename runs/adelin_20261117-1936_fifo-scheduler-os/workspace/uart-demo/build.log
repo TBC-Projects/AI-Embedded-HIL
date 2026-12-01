@@ -1,0 +1,12 @@
+arm-none-eabi-gcc -mcpu=arm1176jzf-s -marm -O2 -g -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -I. -T linker.ld start.S hil.c src/main.c -o kernel.elf -lgcc
+
+src/main.c: In function 'user_task_1_entry':
+src/main.c:154:45: warning: passing argument 3 of 'kernel_syscall_handler' discards 'const' qualifier from pointer target type [-Wdiscarded-qualifiers]
+  154 |     kernel_syscall_handler(1, "secret.txt", msg, 32);
+      |                                             ^~~
+src/main.c:132:68: note: expected 'char *' but argument is of type 'const char *'
+  132 | int kernel_syscall_handler(int syscall_id, const char *arg1, char *arg2, uint32_t arg3) {
+      |                                                              ~~~~~~^~~~
+/Applications/ArmGNUToolchain/14.2.rel1/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/14.2.1/../../../../arm-none-eabi/bin/ld: warning: kernel.elf has a LOAD segment with RWX permissions
+
+arm-none-eabi-objcopy -O binary kernel.elf kernel.bin
