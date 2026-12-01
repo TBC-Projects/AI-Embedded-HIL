@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
-import { createChat, deleteChat, getChat, listChats, stopTask, streamTask } from './backendWorkflow';
+import { continueRun, createChat, deleteChat, getChat, listChats, listRuns, pushRun, stopTask, streamTask } from './backendWorkflow';
 import { mergeConversation } from './chatState';
-import type { ActiveRun, ChatSummary, Conversation, LogEntry } from './workflow';
+import type { ActiveRun, ChatSummary, Conversation, LogEntry, RunInfo } from './workflow';
 
+const REFRESH_MS = 4000;   // how often the dashboard re-reads runs/ through the backend
 const example = 'Create qemu-demo/src/main.c using hil.h. Print Hello from firmware and return 0. Compile qemu-demo, then use run_qemu for 1 second. Explain the UART output. Do not flash.';
 const errorMessage = (error: unknown) => error instanceof TypeError
   ? 'Cannot reach the backend. Check that it is running on port 8000.'
@@ -30,6 +31,54 @@ function ActivityLog({ entries }: { entries: LogEntry[] }) {
   </div>;
 }
 
+/** Name and short description are typed every time; nothing is remembered. */
+function NewRunForm({ busy, onStart, onCancel }: {
+  busy: boolean; onStart: (creator: string, description: string) => void; onCancel: () => void;
+}) {
+  const [creator, setCreator] = useState('');
+  const [description, setDescription] = useState('');
+  const ready = creator.trim() && description.trim();
+  return <form className="run-form" onSubmit={event => { event.preventDefault(); if (ready) onStart(creator.trim(), description.trim()); }}>
+    <label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="adeline" maxLength={60} autoFocus required /></label>
+    <label>Short description<input value={description} onChange={event => setDescription(event.target.value)} placeholder="distributed system" maxLength={200} required /></label>
+    <p className="help">Saved as runs/name_date-time_description/</p>
+    <div className="run-form-actions"><button type="button" className="secondary" onClick={onCancel}>Cancel</button><button className="primary" disabled={!ready || busy}>{busy ? 'Starting…' : 'Start run'}</button></div>
+  </form>;
+}
+
+function RunsPanel({ runs, loading, busy, message, onRefresh, onOpen, onContinue, onPush }: {
+  runs: RunInfo[]; loading: boolean; busy: boolean; message: string;
+  onRefresh: () => void; onOpen: (chatId: string) => void;
+  onContinue: (runId: string, creator: string, description: string) => void;
+  onPush: (runId: string, creator: string) => void;
+}) {
+  // Typed for each action, never saved.
+  const [creator, setCreator] = useState('');
+  const [description, setDescription] = useState('');
+  const named = creator.trim().length > 0;
+  return <div className="runs-panel">
+    <div className="runs-intro">
+      <p>Every run in <code>runs/</code> on this computer: yours, and the ones pulled from GitHub with <code>git pull</code>. <strong>Push</strong> commits only that run's folder on your current branch. <strong>Continue</strong> makes a new run of your own with the same files and conversation; the original is never changed.</p>
+      <div className="runs-name"><label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="needed to continue or push" maxLength={60} /></label>
+        <label>Description for a continued run (optional)<input value={description} onChange={event => setDescription(event.target.value)} placeholder="defaults to the original + cont" maxLength={200} /></label>
+        <button type="button" className="secondary" onClick={onRefresh} disabled={loading}>{loading ? 'Loading…' : 'Refresh'}</button></div>
+      {message && <p className="runs-message" role="status">{message}</p>}
+    </div>
+    {!runs.length ? <p className="help">{loading ? 'Loading runs…' : 'No runs yet. Start one with “New run”, or pull from GitHub.'}</p>
+      : <ol className="runs-list">{runs.map(run => <li key={run.run_id} className="run-card">
+        <div><code className="run-id">{run.run_id}</code>
+          <p className="run-description">{run.description}</p>
+          <p className="help">{run.creator} · {new Date(run.created_at).toLocaleString()} · {run.active ? 'running now' : run.status} · {run.turns} turn{run.turns === 1 ? '' : 's'}
+            {run.continued_from && <> · continued from <code>{run.continued_from}</code></>}</p></div>
+        <div className="run-actions">
+          {run.local_chat_id && <button type="button" className="secondary" onClick={() => onOpen(run.local_chat_id!)}>Open</button>}
+          <button type="button" className="secondary" disabled={!named || busy} title={named ? '' : 'Enter your name first'} onClick={() => onContinue(run.run_id, creator.trim(), description.trim())}>Continue</button>
+          <button type="button" className="primary" disabled={!named || busy || run.active} title={named ? '' : 'Enter your name first'} onClick={() => onPush(run.run_id, creator.trim())}>Push</button>
+        </div>
+      </li>)}</ol>}
+  </div>;
+}
+
 export default function App() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -40,6 +89,12 @@ export default function App() {
   const [creating, setCreating] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [activeRun, setActiveRun] = useState<ActiveRun | null>(null);
+  const [view, setView] = useState<'chat' | 'runs'>('chat');
+  const [showNewRun, setShowNewRun] = useState(false);
+  const [runs, setRuns] = useState<RunInfo[]>([]);
+  const [runsLoading, setRunsLoading] = useState(false);
+  const [runsBusy, setRunsBusy] = useState(false);
+  const [runsMessage, setRunsMessage] = useState('');
   const localRun = useRef<{ id: string; chatId: string; controller: AbortController } | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -55,6 +110,10 @@ export default function App() {
     const data = await listChats();
     setChats(data.chats);
     if (!localRun.current) setActiveRun(data.active_run);
+    // Keep the open conversation in step with runs/: it may have been deleted or updated elsewhere.
+    const ids = new Set(data.chats.map(chat => chat.id));
+    setHistories(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => ids.has(id))));
+    setSelected(current => current && !ids.has(current) ? data.chats[0]?.id ?? null : current);
     return data.chats;
   }, []);
 
@@ -82,13 +141,30 @@ export default function App() {
     loadChat(selected).catch(error => setError(errorMessage(error)));
   }, [selected, loadChat]);
 
+  // Stay in sync with runs/: deletions, git pulls, other tabs and teammates' runs show up
+  // without a reload. Faster while a run is active elsewhere, and on returning to the tab.
+  const lastSeen = useRef<Record<string, string>>({});
+  const viewRef = useRef(view);
+  viewRef.current = view;
   useEffect(() => {
-    if (!activeRun) return;
-    const interval = setInterval(() => {
-      refreshList().catch(() => {});
-      if (selected && !localRun.current) loadChat(selected).catch(() => {});
-    }, 2000);
-    return () => clearInterval(interval);
+    const sync = () => {
+      if (document.hidden) return;
+      refreshList().then(list => {
+        const chat = selected ? list.find(item => item.id === selected) : undefined;
+        const changed = chat && lastSeen.current[chat.id] !== chat.updated_at;
+        if (chat) lastSeen.current[chat.id] = chat.updated_at;
+        if (chat && !localRun.current && (changed || activeRun)) loadChat(chat.id).catch(() => {});
+      }).catch(() => {});
+      if (viewRef.current === 'runs') listRuns().then(setRuns).catch(() => {});
+    };
+    const interval = setInterval(sync, activeRun ? 2000 : REFRESH_MS);
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', sync);
+    };
   }, [activeRun, selected, refreshList, loadChat]);
 
   useEffect(() => {
@@ -96,20 +172,51 @@ export default function App() {
     if (el && follow.current) el.scrollTop = el.scrollHeight;
   }, [current]);
 
-  async function newConversation() {
+  function showConversation(chat: Conversation) {
+    setHistories(previous => ({ ...previous, [chat.id]: chat }));
+    setChats(previous => [chat, ...previous.filter(other => other.id !== chat.id)]);
+    setSelected(chat.id); setView('chat');
+  }
+
+  async function newConversation(creator: string, description: string) {
     if (creating) return;
     setCreating(true); setError('');
     try {
-      const chat = await createChat();
-      setHistories(previous => ({ ...previous, [chat.id]: chat }));
-      setChats(previous => [chat, ...previous]);
-      setSelected(chat.id);
+      showConversation(await createChat(creator, description));
+      setShowNewRun(false);
     } catch (error) { setError(errorMessage(error)); }
     finally { setCreating(false); }
   }
 
+  const loadRuns = useCallback(async () => {
+    setRunsLoading(true);
+    try { setRuns(await listRuns()); }
+    catch (error) { setRunsMessage(errorMessage(error)); }
+    finally { setRunsLoading(false); }
+  }, []);
+
+  function openRuns() { setView('runs'); setRunsMessage(''); void loadRuns(); }
+
+  async function continueSharedRun(runId: string, creator: string, description: string) {
+    setRunsBusy(true); setRunsMessage('');
+    try { showConversation(await continueRun(runId, creator, description || undefined)); }
+    catch (error) { setRunsMessage(errorMessage(error)); }
+    finally { setRunsBusy(false); }
+  }
+
+  async function pushSharedRun(runId: string, creator: string) {
+    setRunsBusy(true); setRunsMessage(`Pushing ${runId}…`);
+    try {
+      const result = await pushRun(runId, creator);
+      setRunsMessage(result.committed
+        ? `Pushed ${runId} to branch ${result.branch}. Teammates get it with git pull.`
+        : `${runId} had no new changes; branch ${result.branch} is up to date on GitHub.`);
+    } catch (error) { setRunsMessage(errorMessage(error)); }
+    finally { setRunsBusy(false); }
+  }
+
   async function removeConversation(id: string) {
-    if (!window.confirm('Delete this conversation and its logs? Shared workspace files will be kept.')) return;
+    if (!window.confirm('Delete this run? Its conversation and its folder in runs/ (files, builds, logs) are deleted on this computer. If it was already pushed, git will show the deletion.')) return;
     try {
       await deleteChat(id);
       setHistories(previous => { const copy = { ...previous }; delete copy[id]; return copy; });
@@ -180,21 +287,26 @@ export default function App() {
   return <div className="chat-app">
     <aside className="sidebar" aria-label="Conversations">
       <a className="brand" href="./"><span className="brand-icon" aria-hidden="true">▥</span> bench <span>/ embedded AI</span></a>
-      <button className="new-chat" onClick={newConversation} disabled={creating}>＋ New conversation</button>
+      {showNewRun
+        ? <NewRunForm busy={creating} onStart={newConversation} onCancel={() => setShowNewRun(false)} />
+        : <button className="new-chat" onClick={() => { setShowNewRun(true); setError(''); }} disabled={creating}>＋ New run</button>}
+      <button className={`runs-button ${view === 'runs' ? 'selected' : ''}`} onClick={openRuns}>⇅ Shared runs</button>
       <p className="eyebrow sidebar-label">CONVERSATIONS</p>
-      <nav>{chats.map(chat => <div key={chat.id} className={`chat-row ${selected === chat.id ? 'selected' : ''}`}>
-        <button className="chat-select" aria-current={selected === chat.id ? 'page' : undefined} onClick={() => { setSelected(chat.id); setError(''); }}>{chat.title}</button>
-        <button className="delete-chat" aria-label={`Delete ${chat.title}`} title="Delete conversation; keep files" disabled={activeRun?.chat_id === chat.id} onClick={() => removeConversation(chat.id)}>×</button>
+      <nav>{chats.map(chat => <div key={chat.id} className={`chat-row ${selected === chat.id && view === 'chat' ? 'selected' : ''}`}>
+        <button className="chat-select" title={chat.run_name ?? undefined} aria-current={selected === chat.id ? 'page' : undefined} onClick={() => { setSelected(chat.id); setView('chat'); setError(''); }}>{chat.title}{chat.run_name && <small className="chat-run-name">{chat.origin === 'pulled' ? 'from GitHub · ' : ''}{chat.run_name}</small>}</button>
+        {chat.origin !== 'pulled' && <button className="delete-chat" aria-label={`Delete ${chat.title}`} title="Delete this run and its folder" disabled={activeRun?.chat_id === chat.id} onClick={() => removeConversation(chat.id)}>×</button>}
       </div>)}</nav>
-      <div className="sidebar-note"><strong>One shared workspace</strong><p>All chats can read and edit the same files. Deleting a chat keeps those files.</p><span>THE BORING CLUB · HIL PROJECT</span></div>
+      <div className="sidebar-note"><strong>One folder per run</strong><p>Each run keeps its own files, builds, QEMU logs and chat in runs/. Push a run to share it; continue anyone's run.</p><span>THE BORING CLUB · HIL PROJECT</span></div>
     </aside>
     <main className="chat-main">
-      <header className="chat-header"><div><p className="eyebrow">FIRMWARE WORKSPACE</p><h1>{current?.title ?? 'Write. Run. Observe.'}</h1></div><span>Local agent · physical flashing simulated</span></header>
+      <header className="chat-header"><div><p className="eyebrow">{view === 'runs' ? 'SHARED RUN HISTORY' : current?.run_name ?? 'FIRMWARE WORKSPACE'}</p><h1>{view === 'runs' ? 'Shared runs' : current?.title ?? 'Write. Run. Observe.'}</h1></div><span>Local agent · physical flashing simulated</span></header>
+      {view === 'runs' ? <RunsPanel runs={runs} loading={runsLoading} busy={runsBusy} message={runsMessage} onRefresh={() => void loadRuns()}
+        onOpen={chatId => { setSelected(chatId); setView('chat'); }} onContinue={continueSharedRun} onPush={pushSharedRun} /> : <>
       <div className="transcript" ref={transcript} onScroll={() => {
         const el = transcript.current;
         if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
       }}>
-        {(!current || !current.runs.length) && <div className="welcome"><span aria-hidden="true">⌁</span><h2>{loading ? 'Loading conversations…' : selected ? 'What shall we build?' : 'Start a conversation.'}</h2><p>Ask the agent to inspect files, write firmware, compile it, or observe its UART output in QEMU.</p><p>Messages and activity logs are saved locally. Every chat shares the current workspace files.</p>{!selected && <button className="primary" onClick={newConversation} disabled={creating || loading}>＋ New conversation</button>}</div>}
+        {(!current || !current.runs.length) && <div className="welcome"><span aria-hidden="true">⌁</span><h2>{loading ? 'Loading conversations…' : selected ? 'What shall we build?' : 'Start a conversation.'}</h2><p>Ask the agent to inspect files, write firmware, compile it, or observe its UART output in QEMU.</p><p>Each run has its own folder in runs/ with its files, builds, QEMU logs and conversation.</p>{!selected && <button className="primary" onClick={() => setShowNewRun(true)} disabled={creating || loading}>＋ New run</button>}</div>}
         {current?.runs.map(run => <article className="turn" key={run.run_id}>
           <div className="user-message"><div className="message-label">YOU <time dateTime={run.created_at}>{new Date(run.created_at).toLocaleString()}</time></div><p>{run.task}</p></div>
           <details className="run-log" open={activeRun?.run_id === run.run_id ? true : undefined}>
@@ -207,15 +319,18 @@ export default function App() {
       </div>
       <div className="composer-area">
         {error && <p className="error" role="alert">{error}</p>}
-        <form className="composer" onSubmit={event => { event.preventDefault(); void send(); }}>
+        {current?.origin === 'pulled' ? <div className="read-only-note">
+          <p><strong>Read-only:</strong> this run came from GitHub ({current.run_name}). To keep working on it, continue it as your own run; the original stays unchanged.</p>
+          <button type="button" className="primary" onClick={openRuns}>Continue in Shared runs</button>
+        </div> : <form className="composer" onSubmit={event => { event.preventDefault(); void send(); }}>
           <label className="sr-only" htmlFor="message">Message the firmware agent</label>
           <textarea id="message" value={task} disabled={!current || !!activeRun} placeholder={selected ? 'Ask a question or request a firmware change…' : 'Create a conversation to begin…'} onChange={event => { if (selected) setDrafts(previous => ({ ...previous, [selected]: event.target.value })); }} onKeyDown={event => {
             if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void send(); }
           }} />
           <div className="composer-actions"><button type="button" className="example-button" disabled={!current || !!activeRun} onClick={() => { if (selected) setDrafts(previous => ({ ...previous, [selected]: example })); }}>Use QEMU example</button><div><button type="button" className="secondary" disabled={!activeRun || stopping} onClick={stop}>{stopping ? 'Stopping…' : 'Stop'}</button><button className="primary" type="submit" disabled={!current || !!activeRun || !task.trim()}>Send ↑</button></div></div>
-        </form>
+        </form>}
         <p className="composer-note">Real model calls, files, builds, and QEMU. One run at a time. Saved chat history does not restore earlier file versions.</p>
-      </div>
+      </div></>}
     </main>
   </div>;
 }

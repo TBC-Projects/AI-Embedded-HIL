@@ -22,11 +22,15 @@ npm ci
 npm run dev
 ```
 
-Open the Local URL printed by Vite (normally http://127.0.0.1:5173). Click New conversation, then send “Do not use tools. Say Hello.” Or click
+Open the Local URL printed by Vite (normally http://127.0.0.1:5173). Click New run, type your name and a short description, then send “Do not use tools. Say Hello.” Or click
 Use QEMU example to fill the composer with a compile/QEMU task.
 Python dependencies, an API key, and model access are required for agent work.
 The compile/QEMU example also needs arm-none-eabi-gcc, arm-none-eabi-objcopy,
 and qemu-system-arm; see the orchestration README. The API key stays on the backend.
+
+**Shared runs** lists every run folder in `runs/` (yours and pulled ones). Type your name
+there to **Continue** a run as a new run of your own, or **Push** your run's folder to
+GitHub on the current branch. See “Shared run history” in the orchestration README.
 
 Vite forwards `/api/*` to http://127.0.0.1:8000 for both dev and preview. No CORS
 configuration or separate frontend environment variables are needed locally.

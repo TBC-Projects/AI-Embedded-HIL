@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createChat, deleteChat, getChat, listChats, readEvents, stopTask, streamTask } from './backendWorkflow';
+import { continueRun, createChat, deleteChat, getChat, listChats, listRuns, pushRun, readEvents, stopTask, streamTask } from './backendWorkflow';
 import { mergeConversation } from './chatState';
 import type { Conversation, StreamEvent } from './workflow';
 
@@ -66,11 +66,44 @@ test('chat API lists, creates, loads and deletes the selected conversation', asy
     requests.push([url, init?.method ?? 'GET']);
     return new Response(JSON.stringify({ id: 'chat-one', chats: [], active_run: null }));
   });
-  await listChats(); await createChat(); await getChat('chat-one'); await deleteChat('chat-one');
+  await listChats(); await createChat('Adeline', 'distributed system'); await getChat('chat-one'); await deleteChat('chat-one');
   assert.deepEqual(requests, [
     ['/api/chats', 'GET'], ['/api/chats', 'POST'],
     ['/api/chats/chat-one', 'GET'], ['/api/chats/chat-one', 'DELETE'],
   ]);
+});
+
+test('a new run sends the typed name and description', async t => {
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, '/api/chats');
+    assert.deepEqual(JSON.parse(init.body as string), { creator: 'Adeline', description: 'distributed system' });
+    return new Response(JSON.stringify({ id: 'chat-one', runs: [] }));
+  });
+  await createChat('Adeline', 'distributed system');
+});
+
+test('runs API lists, continues and pushes a run', async t => {
+  const requests: Array<[string, string, unknown]> = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    requests.push([url, init?.method ?? 'GET', init?.body ? JSON.parse(init.body as string) : null]);
+    return new Response(JSON.stringify({ runs: [], id: 'chat-two', runs_list: [] }));
+  });
+  await listRuns();
+  await continueRun('adeline_20261130-1405_demo', 'Ben');
+  await continueRun('adeline_20261130-1405_demo', 'Ben', 'second try');
+  await pushRun('ben_20261130-1500_demo-cont', 'Ben');
+  assert.deepEqual(requests, [
+    ['/api/runs', 'GET', null],
+    ['/api/runs/adeline_20261130-1405_demo/continue', 'POST', { creator: 'Ben' }],
+    ['/api/runs/adeline_20261130-1405_demo/continue', 'POST', { creator: 'Ben', description: 'second try' }],
+    ['/api/runs/ben_20261130-1500_demo-cont/push', 'POST', { creator: 'Ben' }],
+  ]);
+});
+
+test('a refused push shows the backend reason', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    JSON.stringify({ detail: 'Only adeline can push this run. Use Continue to make your own copy.' }), { status: 422 }));
+  await assert.rejects(pushRun('adeline_x', 'Ben'), /Only adeline can push this run/);
 });
 
 test('loading an older snapshot keeps streamed logs and the completed reply without duplicates', () => {

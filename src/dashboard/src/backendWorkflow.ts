@@ -1,4 +1,4 @@
-import type { ActiveRun, ChatSummary, Conversation, StreamEvent } from './workflow';
+import type { ActiveRun, ChatSummary, Conversation, PushResult, RunInfo, StreamEvent } from './workflow';
 
 // HTTP chunks can split a JSON line or even a UTF-8 character anywhere.
 export async function readEvents(
@@ -62,8 +62,34 @@ export async function listChats(): Promise<{ chats: ChatSummary[]; active_run: A
   return response.json();
 }
 
-export async function createChat(): Promise<Conversation> {
-  const response = await fetch('/api/chats', { method: 'POST' });
+const postJson = (url: string, body: unknown) => fetch(url, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+});
+
+/** Start a new run: the backend creates runs/<name>_<YYYYMMDD-HHMM>_<description>/. */
+export async function createChat(creator: string, description: string): Promise<Conversation> {
+  const response = await postJson('/api/chats', { creator, description });
+  await requireSuccess(response);
+  return response.json();
+}
+
+export async function listRuns(): Promise<RunInfo[]> {
+  const response = await fetch('/api/runs');
+  await requireSuccess(response);
+  return (await response.json()).runs;
+}
+
+/** Continue any run as a new run of your own; the original folder is never changed. */
+export async function continueRun(runId: string, creator: string, description?: string): Promise<Conversation> {
+  const response = await postJson(`/api/runs/${encodeURIComponent(runId)}/continue`,
+    { creator, ...(description ? { description } : {}) });
+  await requireSuccess(response);
+  return response.json();
+}
+
+/** Commit only this run's folder on the current branch and push it to GitHub. */
+export async function pushRun(runId: string, creator: string): Promise<PushResult> {
+  const response = await postJson(`/api/runs/${encodeURIComponent(runId)}/push`, { creator });
   await requireSuccess(response);
   return response.json();
 }
