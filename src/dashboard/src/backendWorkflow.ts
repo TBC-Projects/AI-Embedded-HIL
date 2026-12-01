@@ -73,6 +73,13 @@ export async function createChat(creator: string, description: string): Promise<
   return response.json();
 }
 
+/** Save a conversation from before run folders as a run, credited to `creator`. */
+export async function adoptChat(chatId: string, creator: string, description: string): Promise<Conversation> {
+  const response = await postJson(`/api/chats/${encodeURIComponent(chatId)}/adopt`, { creator, description });
+  await requireSuccess(response);
+  return response.json();
+}
+
 export async function listRuns(): Promise<RunInfo[]> {
   const response = await fetch('/api/runs');
   await requireSuccess(response);

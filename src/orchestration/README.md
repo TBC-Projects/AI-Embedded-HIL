@@ -93,10 +93,10 @@ can be shared through git and continued on any computer. Start one with
 **New run** in the dashboard: type your name and a short description (both
 required every time; nothing is remembered). The folder is named
 `name_YYYYMMDD-HHMM_short-description`, for example
-`adeline_20261130-1405_distributed-system`:
+`name_20261130-1405_distributed-system`:
 
 ```
-runs/adeline_20261130-1405_distributed-system/
+runs/name_20261130-1405_distributed-system/
   run.json            creator, created_at (with timezone), description, status,
                       turns, model, code_version (git commit), continued_from
   conversation.jsonl  one line per finished turn: prompt, outcome, answer, activity log
@@ -135,6 +135,11 @@ The conversation that is running at that moment is never changed. Deleting a run
 in the dashboard deletes its folder too (otherwise it would come back on the next
 check). A read-only run can't be deleted from the dashboard; git manages it.
 
+**Conversations from before run folders** have no folder and can't be pushed or
+continued. Open one and click **Save as a run** (name + short description): it
+gets a folder named with the conversation's original start time, a copy of the old
+shared workspace's projects, its full history, the agent's memory and build copies.
+
 **Why runs never conflict, on any branch:** every run has its own uniquely named
 folder; there is no shared index file (the list is read from each `run.json`); and
 only the creator changes a run, since others continue it as a new run. Merging a
@@ -151,6 +156,8 @@ Runs API:
 - `GET /runs/{run}`: `run.json` plus its turns from `conversation.jsonl`.
 - `POST /runs/{run}/continue` `{"creator": "...", "description": "optional"}`.
 - `POST /runs/{run}/push` `{"creator": "..."}`.
+- `POST /chats/{id}/adopt` `{"creator": "...", "description": "..."}`: save a
+  conversation from before run folders as a run.
 
 ## Saved conversations
 

@@ -100,12 +100,17 @@ async def save_turn_to_run(chat_id: str, turn_id: str) -> None:
         "turn_id": turn_id, "task": turn["task"], "created_at": turn["created_at"],
         "outcome": turn["outcome"], "result": turn["result"], "logs": turn["logs"],
     })
+    await export_session(chat_id, folder.name)
+    run_history.update_run(folder.name, status=turn["outcome"], turns=len(chat["runs"]))
+
+
+async def export_session(chat_id: str, run_name: str) -> None:
+    """Save the agent's memory for this chat into the run folder's session.json."""
     session = await session_service().get_session(
         app_name=APP_NAME, user_id="local_user", session_id=chat_id)
     if session is not None:
-        run_history.save_session(folder.name, [
+        run_history.save_session(run_name, [
             json.loads(redact(event.model_dump_json(exclude_none=True))) for event in session.events])
-    run_history.update_run(folder.name, status=turn["outcome"], turns=len(chat["runs"]))
 
 
 async def restore_session(chat_id: str, run_name: str) -> None:
@@ -333,6 +338,47 @@ async def delete_chat(chat_id: UUID):
     shutil.rmtree(folder)
     return {"message": f"Run {folder.name} deleted: its conversation and its folder in runs/. "
                        f"If it was already pushed, git shows the deletion (undo with git restore runs/{folder.name})."}
+
+
+@app.post("/chats/{chat_id}/adopt")
+async def adopt_chat(chat_id: UUID, request: NewRunRequest):
+    """Save a conversation from before run folders as a run, credited to `creator`.
+
+    The run folder keeps the conversation's original start time in its name. Older
+    conversations all shared one workspace, so its projects are copied in (minus
+    empty test_firmware/ leftovers of an earlier QEMU tool), along with the full
+    history, the agent's memory and copies of the latest builds.
+    """
+    store, chat_id = get_store(), str(chat_id)
+    chat = store.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    if chat.get("run_name"):
+        raise HTTPException(status_code=409, detail=f"This conversation is already the run {chat['run_name']}.")
+    if chat_id == active_chat_id and active_run is not None and not active_run.done():
+        raise HTTPException(status_code=409, detail="Wait for this conversation's run to finish first.")
+    try:
+        info = run_history.create_run(request.creator, request.description, chat_id=chat_id, model=MODEL,
+                                      when=datetime.fromisoformat(chat["created_at"]))
+    except run_history.RunError as error:
+        raise run_error(error) from error
+    folder = run_history.run_dir(info["run_id"])
+    workspace = folder / "workspace"
+    if WORKSPACE_ROOT.is_dir():
+        shutil.copytree(WORKSPACE_ROOT, workspace, dirs_exist_ok=True, symlinks=True,
+                        ignore=shutil.ignore_patterns("test_firmware"))
+    for project in sorted(path for path in workspace.iterdir() if path.is_dir()):
+        if (project / "kernel.elf").is_file():
+            run_history.save_build(folder, project, workspace)
+    store.set_run_name(chat_id, info["run_id"])
+    for turn in chat["runs"]:
+        run_history.append_turn(info["run_id"], {
+            "turn_id": turn["run_id"], "task": turn["task"], "created_at": turn["created_at"],
+            "outcome": turn["outcome"], "result": turn["result"], "logs": turn["logs"]})
+    await export_session(chat_id, info["run_id"])
+    last = chat["runs"][-1]["outcome"] if chat["runs"] else "new"
+    info = run_history.update_run(info["run_id"], status=last, turns=len(chat["runs"]))
+    return {**store.get_chat(chat_id), "run": info}
 
 
 # --- shared runs: list, view, continue, push ---------------------------------------

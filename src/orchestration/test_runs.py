@@ -41,10 +41,10 @@ def folder_hash(folder: Path) -> str:
 class NamingTests(unittest.TestCase):
     def test_run_name_format(self):
         when = datetime(2026, 11, 30, 14, 5, tzinfo=PACIFIC)
-        self.assertEqual(runs.run_name('Adeline', 'Distributed System!', when),
-                         'adeline_20261130-1405_distributed-system')
-        self.assertEqual(runs.run_name('Adeline Xiao', 'uart  hello', when),
-                         'adeline-xiao_20261130-1405_uart-hello')
+        self.assertEqual(runs.run_name('Adelin', 'Distributed System!', when),
+                         'adelin_20261130-1405_distributed-system')
+        self.assertEqual(runs.run_name('Adelin Kim', 'uart  hello', when),
+                         'adelin-kim_20261130-1405_uart-hello')
 
     def test_bad_names_and_descriptions_are_rejected(self):
         when = datetime(2026, 11, 30, 14, 5, tzinfo=PACIFIC)
@@ -93,7 +93,7 @@ class RunsTestCase(unittest.TestCase):
             patched.start()
             self.addCleanup(patched.stop)
 
-    def start_run(self, creator='Adeline', description='distributed system'):
+    def start_run(self, creator='Adelin', description='distributed system'):
         response = self.client.post('/chats', json={'creator': creator, 'description': description})
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
@@ -108,20 +108,20 @@ class RunFolderTests(RunsTestCase):
     """The backend writes everything about a run into runs/<run_id>/."""
 
     def test_new_run_requires_name_and_description(self):
-        for body in ({}, {'creator': 'Adeline'}, {'description': 'x'}, {'creator': '', 'description': 'x'},
-                     {'creator': '!!', 'description': 'x'}, {'creator': 'adeline', 'description': '?'}):
+        for body in ({}, {'creator': 'Adelin'}, {'description': 'x'}, {'creator': '', 'description': 'x'},
+                     {'creator': '!!', 'description': 'x'}, {'creator': 'adelin', 'description': '?'}):
             self.assertEqual(self.client.post('/chats', json=body).status_code, 422, body)
 
     def test_run_folder_records_everything(self):
         chat = self.start_run()
         name = chat['run_name']
         folder = runs.RUNS_ROOT / name
-        self.assertRegex(name, r'^adeline_\d{8}-\d{4}_distributed-system$')
+        self.assertRegex(name, r'^adelin_\d{8}-\d{4}_distributed-system$')
         self.assertEqual(chat['title'], 'distributed system')
         for sub in ('workspace', 'build', 'test', 'results'):
             self.assertTrue((folder / sub).is_dir(), sub)
         info = json.loads((folder / 'run.json').read_text())
-        self.assertEqual(info['creator'], 'adeline')
+        self.assertEqual(info['creator'], 'adelin')
         self.assertEqual(info['status'], 'new')
         self.assertIsNone(info['continued_from'])
         self.assertTrue(datetime.fromisoformat(info['created_at']).tzinfo)   # timezone kept
@@ -174,7 +174,7 @@ class RunFolderTests(RunsTestCase):
         self.assertEqual(json.loads((folder / 'run.json').read_text())['status'], 'failed')
 
     def test_list_runs_shows_local_and_pulled_runs(self):
-        mine = self.start_run('Adeline', 'mine')
+        mine = self.start_run('Adelin', 'mine')
         pulled = runs.create_run('ben', 'from github', chat_id='not-on-this-computer', model='m')
         listed = {run['run_id']: run for run in self.client.get('/runs').json()['runs']}
         self.assertEqual(listed[mine['run_name']]['local_chat_id'], mine['id'])
@@ -182,12 +182,12 @@ class RunFolderTests(RunsTestCase):
         self.assertIsNotNone(listed[pulled['run_id']]['local_chat_id'])   # synced in as a chat
         self.assertEqual(listed[pulled['run_id']]['origin'], 'pulled')
         detail = self.client.get(f"/runs/{mine['run_name']}").json()
-        self.assertEqual((detail['creator'], detail['turns']), ('adeline', []))
+        self.assertEqual((detail['creator'], detail['turns']), ('adelin', []))
         self.assertEqual(self.client.get('/runs/not_a_run').status_code, 422)
 
     def test_another_computer_continues_with_files_history_and_memory(self):
-        # Computer A: Adeline runs a turn, then her run folder is "pushed".
-        original = self.start_run('Adeline', 'distributed system')
+        # Computer A: Adelin runs a turn, then their run folder is "pushed".
+        original = self.start_run('Adelin', 'distributed system')
         first = self.send(original['id'], 'Remember the code word KESTREL', fake_file_model([
             ('WriteFile', {'path': 'node/src/main.c', 'content': 'int main(void) { return 0; }'}),
         ]))
@@ -231,11 +231,11 @@ class RunFolderTests(RunsTestCase):
         self.assertEqual(new_turns[0]['imported_from'], original['run_name'])
 
     def test_continue_on_same_computer_keeps_both_conversations(self):
-        original = self.start_run('Adeline', 'uart demo')
+        original = self.start_run('Adelin', 'uart demo')
         self.send(original['id'], 'Hello', reply('Hi'))
         copy = self.client.post(f"/runs/{original['run_name']}/continue",
-                                json={'creator': 'Adeline', 'description': 'uart demo try two'}).json()
-        self.assertRegex(copy['run_name'], r'^adeline_\d{8}-\d{4}_uart-demo-try-two$')
+                                json={'creator': 'Adelin', 'description': 'uart demo try two'}).json()
+        self.assertRegex(copy['run_name'], r'^adelin_\d{8}-\d{4}_uart-demo-try-two$')
         self.assertEqual(len(self.client.get(f"/chats/{original['id']}").json()['runs']), 1)
         self.assertEqual(len(self.client.get(f"/chats/{copy['id']}").json()['runs']), 1)
 
@@ -247,7 +247,7 @@ class SyncTests(RunsTestCase):
         return [chat['id'] for chat in self.client.get('/chats').json()['chats']]
 
     def test_deleted_run_folder_removes_its_chat(self):
-        chat = self.start_run('Adeline', 'to be removed')
+        chat = self.start_run('Adelin', 'to be removed')
         self.send(chat['id'], 'Hello', reply('Hi'))
         shutil.rmtree(runs.RUNS_ROOT / chat['run_name'])            # e.g. removed by git pull
         self.assertNotIn(chat['id'], self.chat_ids())
@@ -255,14 +255,14 @@ class SyncTests(RunsTestCase):
         self.assertNotIn(chat['run_name'], [run['run_id'] for run in self.client.get('/runs').json()['runs']])
 
     def test_deleting_a_run_deletes_its_folder(self):
-        chat = self.start_run('Adeline', 'delete me')
+        chat = self.start_run('Adelin', 'delete me')
         response = self.client.delete(f"/chats/{chat['id']}")
         self.assertEqual(response.status_code, 200, response.text)
         self.assertFalse((runs.RUNS_ROOT / chat['run_name']).exists())
         self.assertNotIn(chat['id'], self.chat_ids())               # and it does not come back
 
     def test_new_turns_from_another_computer_are_imported(self):
-        chat = self.start_run('Adeline', 'two computers')
+        chat = self.start_run('Adelin', 'two computers')
         self.send(chat['id'], 'First message', reply('First answer'))
         folder = runs.RUNS_ROOT / chat['run_name']
         # Simulate the same run updated elsewhere and pulled: one more turn and memory.
@@ -289,6 +289,43 @@ class SyncTests(RunsTestCase):
                 yield event
 
         self.assertEqual(self.send(chat['id'], 'Third message', follow_up).status_code, 200)
+
+    def test_older_conversation_can_be_saved_as_a_run(self):
+        # A conversation from before run folders: no run_name, files in the shared workspace.
+        store = main.get_store()
+        chat = store.create_chat(title='old conversation', created_at='2026-11-18T03:36:36+00:00')
+        store.start_run(chat['id'], 'old-turn', 'Write a scheduler')
+        store.finish_run('old-turn', 'completed', {'final_response': 'Done', 'model': 'm',
+                                                    'session_id': chat['id'], 'workspace': ''})
+        legacy = main.WORKSPACE_ROOT / 'uart-demo'
+        (legacy / 'src').mkdir(parents=True)
+        (legacy / 'src' / 'main.c').write_text('int main(void) { for (;;) {} }')
+        for name in ('kernel.elf', 'kernel.bin', 'build.log'):
+            (legacy / name).write_text(name)
+        (legacy / 'test_firmware').mkdir()
+        (legacy / 'test_firmware' / 'qemu.log').write_text('')         # leftover, not copied
+        self.assertIsNone(store.get_chat(chat['id'])['run_name'])
+
+        response = self.client.post(f"/chats/{chat['id']}/adopt", json={'creator': 'Adelin', 'description': 'fifo scheduler os'})
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = response.json()
+        created = datetime.fromisoformat('2026-11-18T03:36:36+00:00').astimezone()
+        self.assertEqual(saved['run_name'], f"adelin_{created:%Y%m%d-%H%M}_fifo-scheduler-os")   # original start time
+        folder = runs.RUNS_ROOT / saved['run_name']
+        self.assertTrue((folder / 'workspace/uart-demo/src/main.c').is_file())
+        self.assertFalse((folder / 'workspace/uart-demo/test_firmware').exists())
+        self.assertEqual((folder / 'build/uart-demo/kernel.bin').read_text(), 'kernel.bin')
+        self.assertEqual([turn['task'] for turn in runs.read_turns(saved['run_name'])], ['Write a scheduler'])
+        info = runs.read_run(saved['run_name'])
+        self.assertEqual((info['creator'], info['status'], info['turns'], info['chat_id']),
+                         ('adelin', 'completed', 1, chat['id']))
+        # It is now a normal run: listed, kept by sync, and cannot be saved twice.
+        self.assertIn(chat['id'], self.chat_ids())
+        self.assertEqual(self.client.get(f"/chats/{chat['id']}").json()['run_name'], saved['run_name'])
+        again = self.client.post(f"/chats/{chat['id']}/adopt", json={'creator': 'Adelin', 'description': 'x'})
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(self.client.post('/chats/00000000-0000-0000-0000-000000000000/adopt',
+                                          json={'creator': 'Adelin', 'description': 'x'}).status_code, 404)
 
     def test_sync_is_idempotent(self):
         runs.create_run('ben', 'pulled once', chat_id='x', model='m')
@@ -350,11 +387,11 @@ class GitSharingTests(unittest.TestCase):
         return info['run_id']
 
     def test_push_commits_only_the_run_folder_with_builds_and_logs(self):
-        laptop = self.laptop('adeline-laptop')
+        laptop = self.laptop('adelin-laptop')
         (laptop / 'unrelated.txt').write_text('work in progress')
         git(laptop, 'add', 'unrelated.txt')                       # staged, but must not be pushed
-        name = self.make_run(laptop, 'adeline', 'distributed system', 5)
-        result = runs.push_run(name, 'Adeline', root=laptop / 'runs', repo=laptop)
+        name = self.make_run(laptop, 'adelin', 'distributed system', 5)
+        result = runs.push_run(name, 'Adelin', root=laptop / 'runs', repo=laptop)
         self.assertTrue(result['committed'])
         files = git(self.remote, 'ls-tree', '-r', '--name-only', 'main').split()
         self.assertIn(f'runs/{name}/build/kernel.bin', files)    # builds are pushed despite *.bin ignore
@@ -363,20 +400,20 @@ class GitSharingTests(unittest.TestCase):
         self.assertEqual(git(self.remote, 'log', '-1', '--format=%s', 'main').strip(), f'run: {name}')
 
     def test_two_laptops_push_and_pull_each_others_runs(self):
-        adeline, ben = self.laptop('adeline-laptop'), self.laptop('ben-laptop')
-        first = self.make_run(adeline, 'adeline', 'distributed system', 5)
+        adelin, ben = self.laptop('adelin-laptop'), self.laptop('ben-laptop')
+        first = self.make_run(adelin, 'adelin', 'distributed system', 5)
         second = self.make_run(ben, 'ben', 'uart hello', 6)
-        runs.push_run(first, 'adeline', root=adeline / 'runs', repo=adeline)
+        runs.push_run(first, 'adelin', root=adelin / 'runs', repo=adelin)
         runs.push_run(second, 'ben', root=ben / 'runs', repo=ben)      # remote moved: rebase, no conflict
-        git(adeline, 'pull')
-        listed = [run['run_id'] for run in runs.list_runs(adeline / 'runs')]
+        git(adelin, 'pull')
+        listed = [run['run_id'] for run in runs.list_runs(adelin / 'runs')]
         self.assertEqual(sorted(listed), sorted([first, second]))
 
     def test_branch_merges_into_main_without_conflicts(self):
-        laptop = self.laptop('adeline-laptop')
+        laptop = self.laptop('adelin-laptop')
         git(laptop, 'switch', '-c', 'feature/experiment')
-        on_branch = self.make_run(laptop, 'adeline', 'branch run', 5)
-        runs.push_run(on_branch, 'adeline', root=laptop / 'runs', repo=laptop)
+        on_branch = self.make_run(laptop, 'adelin', 'branch run', 5)
+        runs.push_run(on_branch, 'adelin', root=laptop / 'runs', repo=laptop)
 
         other = self.laptop('ben-laptop')                             # meanwhile, on main
         on_main = self.make_run(other, 'ben', 'main run', 6)
@@ -392,18 +429,18 @@ class GitSharingTests(unittest.TestCase):
                          sorted([on_branch, on_main]))
 
     def test_push_refuses_unsafe_runs(self):
-        laptop = self.laptop('adeline-laptop')
-        name = self.make_run(laptop, 'adeline', 'demo', 5)
-        with self.assertRaisesRegex(runs.RunError, 'Only adeline'):
+        laptop = self.laptop('adelin-laptop')
+        name = self.make_run(laptop, 'adelin', 'demo', 5)
+        with self.assertRaisesRegex(runs.RunError, 'Only adelin'):
             runs.push_run(name, 'ben', root=laptop / 'runs', repo=laptop)   # someone else's run
         folder = laptop / 'runs' / name
         (folder / 'results' / 'notes.txt').write_text('key AIzaSyA1234567890abcdefghijklmnopqrstu')
         with self.assertRaisesRegex(runs.RunError, 'API key'):
-            runs.push_run(name, 'adeline', root=laptop / 'runs', repo=laptop)
+            runs.push_run(name, 'adelin', root=laptop / 'runs', repo=laptop)
         (folder / 'results' / 'notes.txt').unlink()
         (folder / 'results' / 'big.bin').write_bytes(b'\0' * (runs.MAX_FILE_BYTES + 1))
         with self.assertRaisesRegex(runs.RunError, 'not pushed'):
-            runs.push_run(name, 'adeline', root=laptop / 'runs', repo=laptop)
+            runs.push_run(name, 'adelin', root=laptop / 'runs', repo=laptop)
         self.assertNotIn('runs/', git(self.remote, 'ls-tree', '-r', '--name-only', 'main'))
 
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
-import { continueRun, createChat, deleteChat, getChat, listChats, listRuns, pushRun, stopTask, streamTask } from './backendWorkflow';
+import { adoptChat, continueRun, createChat, deleteChat, getChat, listChats, listRuns, pushRun, stopTask, streamTask } from './backendWorkflow';
 import { mergeConversation } from './chatState';
 import type { ActiveRun, ChatSummary, Conversation, LogEntry, RunInfo } from './workflow';
 
@@ -32,17 +32,18 @@ function ActivityLog({ entries }: { entries: LogEntry[] }) {
 }
 
 /** Name and short description are typed every time; nothing is remembered. */
-function NewRunForm({ busy, onStart, onCancel }: {
+function NewRunForm({ busy, onStart, onCancel, action = 'Start run', busyAction = 'Starting…' }: {
   busy: boolean; onStart: (creator: string, description: string) => void; onCancel: () => void;
+  action?: string; busyAction?: string;
 }) {
   const [creator, setCreator] = useState('');
   const [description, setDescription] = useState('');
   const ready = creator.trim() && description.trim();
   return <form className="run-form" onSubmit={event => { event.preventDefault(); if (ready) onStart(creator.trim(), description.trim()); }}>
-    <label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="adeline" maxLength={60} autoFocus required /></label>
-    <label>Short description<input value={description} onChange={event => setDescription(event.target.value)} placeholder="distributed system" maxLength={200} required /></label>
+    <label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="Name" maxLength={60} autoFocus required /></label>
+    <label>Short description<input value={description} onChange={event => setDescription(event.target.value)} placeholder="e.g. uart hello" maxLength={200} required /></label>
     <p className="help">Saved as runs/name_date-time_description/</p>
-    <div className="run-form-actions"><button type="button" className="secondary" onClick={onCancel}>Cancel</button><button className="primary" disabled={!ready || busy}>{busy ? 'Starting…' : 'Start run'}</button></div>
+    <div className="run-form-actions"><button type="button" className="secondary" onClick={onCancel}>Cancel</button><button className="primary" disabled={!ready || busy}>{busy ? busyAction : action}</button></div>
   </form>;
 }
 
@@ -59,8 +60,8 @@ function RunsPanel({ runs, loading, busy, message, onRefresh, onOpen, onContinue
   return <div className="runs-panel">
     <div className="runs-intro">
       <p>Every run in <code>runs/</code> on this computer: yours, and the ones pulled from GitHub with <code>git pull</code>. <strong>Push</strong> commits only that run's folder on your current branch. <strong>Continue</strong> makes a new run of your own with the same files and conversation; the original is never changed.</p>
-      <div className="runs-name"><label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="needed to continue or push" maxLength={60} /></label>
-        <label>Description for a continued run (optional)<input value={description} onChange={event => setDescription(event.target.value)} placeholder="defaults to the original + cont" maxLength={200} /></label>
+      <div className="runs-name"><label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="Name" maxLength={60} /></label>
+        <label>Description for a continued run (optional)<input value={description} onChange={event => setDescription(event.target.value)} placeholder="e.g. uart retry" maxLength={200} /></label>
         <button type="button" className="secondary" onClick={onRefresh} disabled={loading}>{loading ? 'Loading…' : 'Refresh'}</button></div>
       {message && <p className="runs-message" role="status">{message}</p>}
     </div>
@@ -91,6 +92,7 @@ export default function App() {
   const [activeRun, setActiveRun] = useState<ActiveRun | null>(null);
   const [view, setView] = useState<'chat' | 'runs'>('chat');
   const [showNewRun, setShowNewRun] = useState(false);
+  const [adopting, setAdopting] = useState<'closed' | 'open' | 'saving'>('closed');
   const [runs, setRuns] = useState<RunInfo[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsBusy, setRunsBusy] = useState(false);
@@ -137,6 +139,7 @@ export default function App() {
   useEffect(() => {
     if (!selected) return;
     localStorage.setItem('bench-chat', selected);
+    setAdopting('closed');
     follow.current = true;
     loadChat(selected).catch(error => setError(errorMessage(error)));
   }, [selected, loadChat]);
@@ -213,6 +216,16 @@ export default function App() {
         : `${runId} had no new changes; branch ${result.branch} is up to date on GitHub.`);
     } catch (error) { setRunsMessage(errorMessage(error)); }
     finally { setRunsBusy(false); }
+  }
+
+  async function saveAsRun(chatId: string, creator: string, description: string) {
+    setAdopting('saving'); setError('');
+    try {
+      const chat = await adoptChat(chatId, creator, description);
+      setHistories(previous => ({ ...previous, [chat.id]: chat }));
+      await refreshList();
+      setAdopting('closed');
+    } catch (error) { setError(errorMessage(error)); setAdopting('open'); }
   }
 
   async function removeConversation(id: string) {
@@ -319,6 +332,11 @@ export default function App() {
       </div>
       <div className="composer-area">
         {error && <p className="error" role="alert">{error}</p>}
+        {current && !current.run_name && current.origin !== 'pulled' && (adopting === 'closed'
+          ? <div className="read-only-note"><p><strong>Not a shared run yet:</strong> this conversation is from before run folders, so it has no folder in runs/ and can't be pushed or continued.</p>
+              <button type="button" className="secondary" disabled={!!activeRun} onClick={() => setAdopting('open')}>Save as a run</button></div>
+          : <div className="adopt-form"><NewRunForm busy={adopting === 'saving'} action="Save as run" busyAction="Saving…"
+              onStart={(creator, description) => void saveAsRun(current.id, creator, description)} onCancel={() => setAdopting('closed')} /></div>)}
         {current?.origin === 'pulled' ? <div className="read-only-note">
           <p><strong>Read-only:</strong> this run came from GitHub ({current.run_name}). To keep working on it, continue it as your own run; the original stays unchanged.</p>
           <button type="button" className="primary" onClick={openRuns}>Continue in Shared runs</button>

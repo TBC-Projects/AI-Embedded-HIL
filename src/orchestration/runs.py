@@ -47,7 +47,7 @@ class RunError(ValueError):
 # --- names -------------------------------------------------------------------
 
 def clean_creator(creator: str) -> str:
-    """'Adeline Xiao' -> 'adeline-xiao'. Letters, digits and '-' only."""
+    """'First Last' -> 'first-last'. Letters, digits and '-' only."""
     name = re.sub(r"[^a-z0-9]+", "-", creator.strip().lower()).strip("-")
     if not NAME_PATTERN.match(name):
         raise RunError("Enter your name (letters, numbers or '-', up to 30 characters).")
@@ -68,7 +68,7 @@ def clean_description(description: str) -> str:
 
 
 def run_name(creator: str, description: str, when: datetime) -> str:
-    """name_YYYYMMDD-HHMM_short-description, e.g. adeline_20261130-1405_distributed-system."""
+    """name_YYYYMMDD-HHMM_short-description, e.g. name_20261130-1405_distributed-system."""
     return f"{clean_creator(creator)}_{when:%Y%m%d-%H%M}_{clean_description(description)}"
 
 

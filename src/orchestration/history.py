@@ -68,6 +68,11 @@ class ChatStore:
                        'VALUES (:id, :title, :created_at, :updated_at, :run_name, :origin)', chat)
         return chat
 
+    def set_run_name(self, chat_id: str, run_name: str):
+        """Link an older conversation to the run folder it was just saved into."""
+        with self.connect() as db:
+            db.execute("UPDATE chats SET run_name=?, origin='local' WHERE id=?", (run_name, chat_id))
+
     def turn_ids(self, chat_id: str) -> set[str]:
         with self.connect() as db:
             return {row['id'] for row in db.execute('SELECT id FROM chat_runs WHERE chat_id=?', (chat_id,))}
