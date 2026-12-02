@@ -1,0 +1,5 @@
+arm-none-eabi-gcc -mcpu=arm1176jzf-s -marm -O2 -g -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -I. -T linker.ld start.S hil.c src/main.c -o kernel.elf -lgcc
+
+C:/Program Files (x86)/Arm GNU Toolchain arm-none-eabi/14.2 rel1/bin/../lib/gcc/arm-none-eabi/14.2.1/../../../../arm-none-eabi/bin/ld.exe: warning: kernel.elf has a LOAD segment with RWX permissions
+
+arm-none-eabi-objcopy -O binary kernel.elf kernel.bin
