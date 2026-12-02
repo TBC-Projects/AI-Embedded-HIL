@@ -35,18 +35,39 @@ always_ff@(posedge clk or posedge rst) begin
         data <= 8'b0;
         frame_err <= 1'b0;
         valid <= 1'b0;
-        receiving <= 1'b0;
-    end else if (rx_sync2 == 1'b0) begin
-        // we see a start bit, let's wait to see if it's valid
-        if (counter == (CYCLE_COUNT / 2) - 1) begin
-            if (rx_sync2 == 1'b0) begin
-                // start receiving data since it's still a start bit
-                counter <= '0;
+    end else begin
 
-            end else begin
-                // we are going to sample in the middle, so wait a full bit period before sampling
-                if (c)
+        valid <= '0;
+        case(state)
+            IDLE: begin
+                if (rx_sync2 == 1'b0) begin
+                    state <= START;
+                    counter <= '0;
+                end
             end
+
+            START: begin
+                if (counter == (CYCLE_COUNT / 2) - 1) begin
+                    if (rx_sync2 == 1'b0) begin
+                        state <= DATA;
+                    end else begin
+                        state <= IDLE;
+                    end
+
+                end
+            end
+
+            DATA: begin
+        // we see a start bit, let's wait to see if it's valid
+        // if (counter == (CYCLE_COUNT / 2) - 1) begin
+        //     if (rx_sync2 == 1'b0) begin
+        //         // start receiving data since it's still a start bit
+        //         counter <= '0;
+
+        //     end else begin
+        //         // we are going to sample in the middle, so wait a full bit period before sampling
+        //         if (c)
+        //     end
         end
 
     end
