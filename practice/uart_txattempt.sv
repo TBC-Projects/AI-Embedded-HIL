@@ -16,7 +16,7 @@ module uart_tx #(
 
     // https://easyfpga.blog/posts/uart-implementation-ep5/
 
-    always_ff (@posedge clk or posedge rst) begin
+    always_ff @(posedge clk or posedge rst) begin
         if (rst) begin // initializing everything
             tx <= 1'b1;
             busy <= 1'b0;
@@ -39,5 +39,41 @@ module uart_tx #(
         end
     end
 
-    tx = frame[0]; // tx takes the LSB of the frame
+    assign tx = frame[0]; // tx takes the LSB of the frame
+endmodule
+
+
+module top (
+    output logic [7:0] data,
+    input logic clk,
+    input logic busy,
+    input logic rst
+);
+
+logic charnum;
+
+always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin
+        charnum <= '0;
+    end else if (!busy) begin
+        if (charnum == 0)
+            data <= "H";
+            else if (charnum == 1)
+            data <= "E";
+            else if (charnum == 2)
+            data <= "L";
+            else if (charnum == 3)
+            data <= "L";
+            else if (charnum == 4)
+            data <= "O";
+            else if (charnum == 5)
+            data <= "\r";
+            else if (charnum == 6)
+            data <= "\n";
+
+        charnum <= charnum + 1'b1;
+    end
+
+end
+
 endmodule
