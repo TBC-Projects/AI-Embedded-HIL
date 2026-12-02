@@ -25,6 +25,8 @@ logic [1:0] state;
 logic rx_sync1;
 logic rx_sync2;
 
+logic [2:0] bit_index;
+
 always_ff @(posedge clk) begin
     rx_sync1 <= rst;
     rx_sync2 <= rx_sync1;
@@ -58,6 +60,17 @@ always_ff@(posedge clk or posedge rst) begin
             end
 
             DATA: begin
+                if (counter == CYCLE_COUNT - 1) begin
+                    counter <= '0;
+                    data <= {rx_sync2, data[7:1]};    
+                    if (bit_index == 7) begin
+                        if (rx_sync2 == 1'b1) begin
+                            state <= STOP;
+                        end else begin
+                            frame_err <= 1'b1;
+                        end     
+
+                    bit_index <= bit_index + 1'b1;
         // we see a start bit, let's wait to see if it's valid
         // if (counter == (CYCLE_COUNT / 2) - 1) begin
         //     if (rx_sync2 == 1'b0) begin
