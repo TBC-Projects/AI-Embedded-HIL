@@ -86,10 +86,83 @@ remembers earlier messages and tool results. A new chat starts with separate
 conversation context but can discover and edit the same current files. Files are
 not automatically cleared, restored, or versioned when switching chats.
 
+## Shared run history (`runs/`)
+
+Every conversation is a **run** with its own folder at the repository root, so runs
+can be shared through git and continued on any computer. Start one with
+**New run** in the dashboard: type your name and a short description (both
+required every time; nothing is remembered). The folder is named
+`name_YYYYMMDD-HHMM_short-description`, for example
+`name_20261130-1405_distributed-system`:
+
+```
+runs/name_20261130-1405_distributed-system/
+  run.json            creator, created_at (with timezone), description, status,
+                      turns, model, code_version (git commit), continued_from
+  conversation.jsonl  one line per finished turn: prompt, outcome, answer, activity log
+  session.json        the agent's memory (ADK session events), used by Continue
+  workspace/          the files the agent writes; each run has its own
+  build/<project>/    copies of kernel.elf, kernel.bin, build.log from each compile
+  test/               QEMU UART logs, one qemu_<time>.log per run_qemu call
+  results/            plots and experiment outputs you add yourself
+```
+
+**Share a run:** in **Shared runs**, type your name and click **Push**. The backend
+commits only that run's folder (`git commit --only runs/<run>`) with the message
+`run: <run>` on your current branch and pushes it; if someone pushed first, it
+rebases and pushes again. It refuses to push someone else's run, a run that is
+still working, a file that looks like an API key, a file over 5 MB, or a run over
+20 MB. Teammates get it with `git pull`. Pushing uses your normal git login.
+
+**Continue a run** (yours or a teammate's): type your name and click **Continue**.
+This makes a NEW run (`<you>_<now>_<description>-cont`, or your own description)
+with `continued_from` set. It copies the original's workspace, its turns (so the
+history is shown) and its `session.json`, so the agent remembers the whole
+conversation. The original folder is never changed.
+
+**Everything stays in sync with `runs/`.** The run folders are the source of truth;
+this computer's chat list is a copy that follows them. Every time the dashboard
+asks for the chat list (it re-checks every 4 seconds and when you return to the
+tab), the backend compares it with `runs/`:
+
+| In `runs/` | In the dashboard |
+|---|---|
+| a run folder is gone (deleted, or removed by `git pull`) | its conversation disappears |
+| a folder with no conversation here (pulled from GitHub) | appears as a **read-only** conversation with its history and the agent's memory; Continue it to work on it |
+| a folder with turns this computer hasn't seen | the new turns and the agent's memory are imported |
+
+The conversation that is running at that moment is never changed. Deleting a run
+in the dashboard deletes its folder too (otherwise it would come back on the next
+check). A read-only run can't be deleted from the dashboard; git manages it.
+
+**Conversations from before run folders** have no folder and can't be pushed or
+continued. Open one and click **Save as a run** (name + short description): it
+gets a folder named with the conversation's original start time, a copy of the old
+shared workspace's projects, its full history, the agent's memory and build copies.
+
+**Why runs never conflict, on any branch:** every run has its own uniquely named
+folder; there is no shared index file (the list is read from each `run.json`); and
+only the creator changes a run, since others continue it as a new run. Merging a
+branch into `main` therefore only adds run folders. Push runs after they finish so
+the same `run.json` isn't committed twice from different places.
+
+`.gitignore` ignores `*.elf`, `*.bin` and `*.log` everywhere else; exceptions keep
+them inside `runs/`. Keys are removed from saved logs, and `.env` stays ignored.
+
+Runs API:
+
+- `GET /runs`: every run in `runs/` (yours and pulled ones), newest first, with
+  `local_chat_id` and `origin` (`local` or `pulled`). Like `GET /chats`, it syncs first.
+- `GET /runs/{run}`: `run.json` plus its turns from `conversation.jsonl`.
+- `POST /runs/{run}/continue` `{"creator": "...", "description": "optional"}`.
+- `POST /runs/{run}/push` `{"creator": "..."}`.
+- `POST /chats/{id}/adopt` `{"creator": "...", "description": "..."}`: save a
+  conversation from before run folders as a run.
+
 ## Saved conversations
 
-The sidebar lets you create, select, continue, and delete chats. Chat titles come
-from the first prompt. Each turn shows its prompt, expandable chronological log
+The sidebar lets you create, select, continue, and delete chats. Chat titles are
+the run's short description. Each turn shows its prompt, expandable chronological log
 (including QEMU captures), and Markdown answer. Failed/stopped turns keep their
 logs without inventing an answer. Only one run can be active across all chats.
 Switching chats keeps that run going; closing/reloading its browser stream stops
@@ -105,8 +178,8 @@ silently repeating a possible file write or build.
 SQLite is included with Python. `aiosqlite` in requirements.txt supplies ADK's async
 adapter; install it with the normal pip requirements command. No database server,
 Homebrew package, or database configuration is required. Back up the data directory
-with the backend stopped. Deleting a chat removes its conversation and logs, but
-keeps workspace files. Earlier runs made before this feature cannot be recovered.
+with the backend stopped. Deleting a run removes its conversation and its folder
+in `runs/`; conversations from before run folders keep their shared files. Earlier runs made before this feature cannot be recovered.
 History grows with messages, source code/tool results, and logs; there is no
 automatic retention or context compaction yet. Long conversations also send more
 context to Gemini and may use more tokens.
@@ -114,18 +187,21 @@ context to Gemini and may use more tokens.
 API endpoints:
 
 - `GET /chats`: sidebar list and the current active run, if any.
-- `POST /chats`: create an empty chat; returns its `id`.
+- `POST /chats` `{"creator": "...", "description": "..."}`: start a new run and its
+  chat; returns its `id` and `run_name`. Both fields are required.
 - `GET /chats/{id}`: saved turns, logs, and answers.
-- `DELETE /chats/{id}`: delete history, keeping files; stop its active run first.
+- `DELETE /chats/{id}`: delete the run and its folder; stop its active run first.
+  Read-only (pulled) runs are refused (409); sending a message to one is refused too.
 - Both task endpoints accept `{"task":"...", "chat_id":"..."}`. Reuse the returned
-  chat ID for follow-ups. Omitting it creates a new saved chat for compatibility
-  with existing curl commands. `session_id` is the chat ID; `run_id` identifies
-  one turn.
+  chat ID for follow-ups. To start a new run instead, omit `chat_id` and send
+  `"creator"` and `"description"`; a request with neither is rejected (422).
+  `session_id` is the chat ID; `run_id` identifies one turn (not the run folder).
 
 Artifact IDs are local to a turn. To run a previous project's firmware in a later
 message, ask the agent to compile that project again before calling run_qemu or
-flash_firmware. The agent is instructed to inspect current files, since another
-chat may have edited them.
+flash_firmware. The agent is instructed to read the current files before revising
+them. Conversations created before run folders existed keep using the old shared
+`src/orchestration/workspaces/` folder.
 
 In main.py, EnvironmentToolset supplies existing ADK implementations. We select
 its three file tools and register them beside compile_firmware, run_qemu, and flash_firmware.
@@ -315,7 +391,7 @@ operations. Its unresolved interfaces are documented in src/runner/README.md.
 
 ```sh
 python -m pip install -r src/orchestration/requirements-dev.txt
-python -m unittest src.orchestration.test_api src.orchestration.test_qemu src.orchestration.test_history src.orchestration.test_stream
+python -m unittest src.orchestration.test_api src.orchestration.test_qemu src.orchestration.test_history src.orchestration.test_stream src.orchestration.test_runs
 ```
 
 Tests replace the model transport. Most mock the build stage to test ADK plumbing;
@@ -325,7 +401,12 @@ QEMU UART feedback reaching the model, bounded process cleanup (including cancel
 early errors and bounded output buffers,
 missing tools, invalidation after a failed rebuild, artifact handoff, separate chats and reused
 sessions after restart, saved logs/errors, chat deletion without deleting files, real file write/read/edit and persistence, workspace path rejection,
-shell-tool exclusion, thought filtering, request validation, and error responses. They do not
+shell-tool exclusion, thought filtering, request validation, and error responses.
+`test_runs.py` covers run names, the run folder contents, continuing a run on a
+second "computer" (separate database, same `runs/`) with its files, history and
+agent memory, and real git: pushing only the run folder, two laptops pushing to
+the same branch, refused pushes, and merging a branch into `main` with no conflicts.
+They do not
 verify Gemini connectivity, credentials, quota, or real model tool selection.
 
 ## Dashboard streaming and Stop

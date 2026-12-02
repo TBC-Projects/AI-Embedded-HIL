@@ -39,6 +39,13 @@ class ChatStore:
                 CREATE INDEX IF NOT EXISTS chat_runs_by_chat ON chat_runs(chat_id);
                 CREATE INDEX IF NOT EXISTS run_logs_by_run ON run_logs(run_id);
             ''')
+            # Older databases: each chat now remembers its shared run folder (runs/<run_name>/).
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(chats)')}
+            if 'run_name' not in columns:
+                db.execute('ALTER TABLE chats ADD COLUMN run_name TEXT')
+            # 'local' = started on this computer; 'pulled' = arrived through git (read-only).
+            if 'origin' not in columns:
+                db.execute("ALTER TABLE chats ADD COLUMN origin TEXT NOT NULL DEFAULT 'local'")
 
     @contextmanager
     def connect(self):
@@ -51,11 +58,45 @@ class ChatStore:
         finally:
             db.close()
 
-    def create_chat(self) -> dict:
-        chat = {'id': str(uuid4()), 'title': 'New conversation', 'created_at': now(), 'updated_at': now()}
+    def create_chat(self, title: str = 'New conversation', run_name: str | None = None,
+                    chat_id: str | None = None, origin: str = 'local',
+                    created_at: str | None = None) -> dict:
+        chat = {'id': chat_id or str(uuid4()), 'title': title, 'created_at': created_at or now(),
+                'updated_at': created_at or now(), 'run_name': run_name, 'origin': origin}
         with self.connect() as db:
-            db.execute('INSERT INTO chats VALUES (:id, :title, :created_at, :updated_at)', chat)
+            db.execute('INSERT INTO chats(id, title, created_at, updated_at, run_name, origin) '
+                       'VALUES (:id, :title, :created_at, :updated_at, :run_name, :origin)', chat)
         return chat
+
+    def set_run_name(self, chat_id: str, run_name: str):
+        """Link an older conversation to the run folder it was just saved into."""
+        with self.connect() as db:
+            db.execute("UPDATE chats SET run_name=?, origin='local' WHERE id=?", (run_name, chat_id))
+
+    def turn_ids(self, chat_id: str) -> set[str]:
+        with self.connect() as db:
+            return {row['id'] for row in db.execute('SELECT id FROM chat_runs WHERE chat_id=?', (chat_id,))}
+
+    def chat_for_run(self, run_name: str) -> dict | None:
+        """The local conversation for a shared run folder, if this computer has one."""
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM chats WHERE run_name=?', (run_name,)).fetchone()
+            return dict(row) if row else None
+
+    def import_turn(self, chat_id: str, turn: dict):
+        """Copy one finished turn from a run's conversation.jsonl into this computer's history."""
+        with self.connect() as db:
+            db.execute('UPDATE chats SET updated_at=MAX(updated_at, ?) WHERE id=?', (turn['created_at'], chat_id))
+            db.execute('INSERT INTO chat_runs VALUES (?, ?, ?, ?, ?, ?)',
+                       (turn['turn_id'], chat_id, turn['task'], turn['created_at'], turn['outcome'],
+                        json.dumps(turn['result']) if turn.get('result') is not None else None))
+            for event in turn.get('logs', []):
+                event = {key: value for key, value in event.items() if key != 'id'}
+                event.update(run_id=turn['turn_id'], chat_id=chat_id)
+                cursor = db.execute('INSERT INTO run_logs(run_id, event) VALUES (?, ?)',
+                                    (turn['turn_id'], json.dumps(event)))
+                db.execute('UPDATE run_logs SET event=? WHERE id=?',
+                           (json.dumps({**event, 'id': cursor.lastrowid}), cursor.lastrowid))
 
     def list_chats(self) -> list[dict]:
         with self.connect() as db:

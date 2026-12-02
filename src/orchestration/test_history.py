@@ -34,16 +34,22 @@ class HistoryTests(unittest.TestCase):
             patched = patch.object(main, name, value)
             patched.start()
             self.addCleanup(patched.stop)
+        runs_patch = patch.object(main.run_history, 'RUNS_ROOT', self.root / 'runs')
+        runs_patch.start()
+        self.addCleanup(runs_patch.stop)
         env = patch.dict('os.environ', {'GOOGLE_API_KEY': 'offline-history-key'})
         env.start()
         self.addCleanup(env.stop)
         self.client = TestClient(main.app)
         self.addCleanup(self.client.close)
 
-    def new_chat(self):
-        response = self.client.post('/chats')
+    def new_chat(self, description='history test'):
+        response = self.client.post('/chats', json={'creator': 'Tester', 'description': description})
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()['id']
+
+    def workspace_of(self, chat):
+        return self.root / 'runs' / self.client.get(f'/chats/{chat}').json()['run_name'] / 'workspace'
 
     def send(self, chat_id, text, model):
         with patch(MODEL_METHOD, model):
@@ -76,31 +82,32 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(first.json()['session_id'], second.json()['session_id'])
         self.assertEqual(len(self.client.get(f'/chats/{chat}').json()['runs']), 2)
 
-    def test_new_chat_has_separate_context_but_can_read_shared_files(self):
-        first_chat = self.new_chat()
-        created = self.send(first_chat, 'Create a shared file', fake_file_model([
-            ('WriteFile', {'path': 'shared/src/main.c', 'content': 'int main(void) { return 0; }'}),
+    def test_new_run_has_separate_context_and_separate_files(self):
+        # Each run has its own folder, so runs never overwrite each other's files.
+        first_chat = self.new_chat('first run')
+        created = self.send(first_chat, 'Create a file', fake_file_model([
+            ('WriteFile', {'path': 'mine/src/main.c', 'content': 'int main(void) { return 0; }'}),
         ]))
         self.assertEqual(created.status_code, 200, created.text)
-        second_chat = self.new_chat()
-        transport = fake_file_model([
-            ('list_directory', {}), ('ReadFile', {'path': 'shared/src/main.c'}),
-        ])
+        second_chat = self.new_chat('second run')
+        transport = fake_file_model([('list_directory', {}), ('ReadFile', {'path': 'mine/src/main.c'})])
 
         async def inspect(model, llm_request, stream=False):
-            self.assertNotIn('Create a shared file', history_text(llm_request))
+            self.assertNotIn('Create a file', history_text(llm_request))
             async for event in transport(model, llm_request, stream):
                 yield event
 
         inspected = self.send(second_chat, 'Inspect existing source', inspect)
         self.assertEqual(inspected.status_code, 200, inspected.text)
         results = [event['result'] for event in inspected.json()['tool_events'] if event['type'] == 'tool_result']
-        self.assertEqual(results[0]['entries'][0]['name'], 'shared')
-        self.assertIn('return 0', results[1]['content'])
-        self.assertEqual(created.json()['workspace'], inspected.json()['workspace'])
+        self.assertEqual(results[0]['entries'], [])        # the second run starts empty
+        self.assertEqual(results[1]['status'], 'error')     # and cannot see the first run's file
+        self.assertNotEqual(created.json()['workspace'], inspected.json()['workspace'])
+        self.assertTrue((self.workspace_of(first_chat) / 'mine/src/main.c').is_file())
 
-    def test_delete_removes_history_and_adk_session_but_keeps_files(self):
+    def test_delete_removes_history_adk_session_and_run_folder(self):
         chat = self.new_chat()
+        workspace = self.workspace_of(chat)
         response = self.send(chat, 'Save a file', fake_file_model([
             ('WriteFile', {'path': 'keep.c', 'content': 'keep me'}),
         ]))
@@ -108,7 +115,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f'/chats/{chat}').status_code, 200)
         self.assertEqual(self.client.get(f'/chats/{chat}').status_code, 404)
         self.assertEqual(self.client.get('/chats').json()['chats'], [])
-        self.assertEqual((self.root / 'workspace/keep.c').read_text(), 'keep me')
+        self.assertFalse(workspace.parent.exists())      # runs/ is the source of truth: folder deleted too
         with sqlite3.connect(self.root / 'data/conversations.db') as db:
             for table in ('chats', 'chat_runs', 'run_logs', 'sessions', 'events'):
                 self.assertEqual(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)

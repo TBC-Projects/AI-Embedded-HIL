@@ -1,0 +1,13 @@
+artifact_id: firmware-2dd20e25b0bf4f0a82a960508a6cc27a
+duration_seconds: 2
+execution_status: observation_complete
+
+--- UART output ---
+HIL:BOOT
+Hello from the shared run history test
+Hello from the shared run history test
+Hello from the shared run history test
+HIL:DONE
+
+--- QEMU errors ---
+
