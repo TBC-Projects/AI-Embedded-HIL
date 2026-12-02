@@ -59,33 +59,40 @@ always_ff@(posedge clk or posedge rst) begin
                 end
             end
 
+            // we're taking in data, each clock period we shift in the data
             DATA: begin
                 if (counter == CYCLE_COUNT - 1) begin
                     counter <= '0;
                     data <= {rx_sync2, data[7:1]};    
                     if (bit_index == 7) begin
+                        // if the stop bit is 1, we can go to stop
+                        // if it's not, we'll send frame error and keep taking in data until we get to the stop bit
                         if (rx_sync2 == 1'b1) begin
                             state <= STOP;
                         end else begin
                             frame_err <= 1'b1;
                         end     
 
-                    bit_index <= bit_index + 1'b1;
-        // we see a start bit, let's wait to see if it's valid
-        // if (counter == (CYCLE_COUNT / 2) - 1) begin
-        //     if (rx_sync2 == 1'b0) begin
-        //         // start receiving data since it's still a start bit
-        //         counter <= '0;
+                        bit_index <= bit_index + 1'b1;
+                    end
+                end
+            end
 
-        //     end else begin
-        //         // we are going to sample in the middle, so wait a full bit period before sampling
-        //         if (c)
-        //     end
-        end
+            // if we're done, pulse valid and go back to idle
+            STOP: begin
+                if (counter == CYCLE_COUNT -1) begin
+                    valid <= 1'b1;
+                    state <= IDLE;
+                end
+            end
 
+            default: begin
+                state <= IDLE;
+            end
+
+
+        endcase
     end
-
-
     counter <= counter + 1'b1;
 end
 
