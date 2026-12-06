@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1010" viewBox="0 0 1440 1010" role="img" aria-labelledby="title desc">
+  <title id="title">AI Embedded HIL: QEMU testing and physical deployment architecture</title>
+  <desc id="desc">Three lanes show generated firmware testing on Raspberry Pi Zero QEMU raspi0, an independent QEMU virt plus U-Boot YMODEM regression test, and a future physical Raspberry Pi and FPGA hardware-in-the-loop measurement. The deployment regression reuses upload logic but is not a mandatory step for every generated program. Dotted arrows indicate planned integration.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#51647e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="arrowblue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#2974cc" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="arrowamber" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#bd7815" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <style>
+      text{font-family:Inter,Arial,Helvetica,sans-serif;fill:#21344b}
+      .heading{font-size:31px;font-weight:750;letter-spacing:-.7px}
+      .sub{font-size:16px;fill:#52647b}
+      .laneTitle{font-size:21px;font-weight:700;fill:#223a59}
+      .laneSub{font-size:14px;fill:#58708c}
+      .cardTitle{font-size:17px;font-weight:700}
+      .cardBody{font-size:13.5px;fill:#536580}
+      .small{font-size:12.5px;fill:#59708a}
+      .tag{font-size:11px;font-weight:750;letter-spacing:.4px}
+      .arrow{fill:none;stroke:#63748d;stroke-width:2.5;marker-end:url(#arrow);stroke-linecap:round;stroke-linejoin:round}
+      .plannedArrow{fill:none;stroke:#2974cc;stroke-width:2.5;stroke-dasharray:7 6;marker-end:url(#arrowblue);stroke-linecap:round;stroke-linejoin:round}
+      .regArrow{fill:none;stroke:#bd7815;stroke-width:2.5;marker-end:url(#arrowamber);stroke-linecap:round;stroke-linejoin:round}
+      .card{fill:#ffffff;stroke:#b9c7d9;stroke-width:1.5}
+      .team{fill:#f3f7fc;stroke:#7d9cc4;stroke-width:1.6}
+      .manual{fill:#fff9ec;stroke:#e4b364;stroke-width:1.6}
+      .planned{fill:#f3f7ff;stroke:#76a4dc;stroke-width:1.7;stroke-dasharray:6 4}
+    </style>
+  </defs>
+  <rect width="1440" height="1010" fill="#f7f9fc" />
+  <rect x="0" y="0" width="1440" height="12" fill="#215a9b"/>
+
+  <text class="heading" x="58" y="65">AI Embedded HIL: where the QEMU tests fit</text>
+  <text class="sub" x="58" y="94">Firmware simulation, bootloader transfer testing, and physical GPIO measurement have different jobs.</text>
+  <g transform="translate(750 40)">
+    <rect width="178" height="30" rx="15" fill="#e9f0fa" stroke="#8ba6c8"/>
+    <circle cx="16" cy="15" r="5" fill="#638cbf"/><text x="29" y="20" class="small">Team implementation</text>
+    <rect x="190" width="185" height="30" rx="15" fill="#fff5df" stroke="#dcb265"/>
+    <circle cx="206" cy="15" r="5" fill="#c48c28"/><text x="219" y="20" class="small">Manually demonstrated</text>
+    <rect x="387" width="187" height="30" rx="15" fill="#edf4ff" stroke="#78a7e0" stroke-dasharray="5 3"/>
+    <circle cx="403" cy="15" r="5" fill="#3984d5"/><text x="416" y="20" class="small">Planned integration</text>
+  </g>
+
+  <!-- LANE 1: firmware -->
+  <rect x="40" y="130" width="1360" height="226" rx="22" fill="#ecf3fc" stroke="#cbdcf0" stroke-width="1.5"/>
+  <text class="laneTitle" x="65" y="163">1. Generated firmware: QEMU raspi0 gate</text>
+  <text class="laneSub" x="65" y="185">Intended per-candidate check: does Pi-targeted firmware start and report completion?</text>
+  <g>
+    <rect class="card" x="70" y="213" width="223" height="110" rx="13"/>
+    <text class="cardTitle" x="89" y="244">LLM / orchestrator</text>
+    <text class="cardBody" x="89" y="269">Generates C source files</text>
+    <text class="cardBody" x="89" y="289">and interprets feedback</text>
+  </g>
+  <path class="arrow" d="M294 268 H330"/>
+  <g>
+    <rect class="team" x="340" y="213" width="238" height="110" rx="13"/>
+    <text class="cardTitle" x="359" y="244">ARM compiler</text>
+    <text class="cardBody" x="359" y="269">Pi Zero / ARM1176 ELF</text>
+    <text class="cardBody" x="359" y="289">(startup + linker + C)</text>
+  </g>
+  <path class="arrow" d="M579 268 H615"/>
+  <g>
+    <rect class="team" x="625" y="213" width="316" height="110" rx="13"/>
+    <text class="cardTitle" x="644" y="244">QEMU raspi0</text>
+    <text class="cardBody" x="644" y="269">Loads ELF directly — no U-Boot</text>
+    <text class="cardBody" x="644" y="289">Reads UART, HIL:BOOT / DONE / PANIC</text>
+  </g>
+  <path class="arrow" d="M942 268 H978"/>
+  <g>
+    <rect class="team" x="988" y="213" width="372" height="110" rx="13"/>
+    <text class="cardTitle" x="1007" y="244">Software-gate result</text>
+    <text class="cardBody" x="1007" y="269">Pass, fail, or timeout + console log</text>
+    <text class="cardBody" x="1007" y="289">Not a physical GPIO/timing verdict</text>
+  </g>
+  <!-- Linking firmware gate to hardware -->
+  <path class="plannedArrow" d="M1172 324 V369 H23 V814 H68"/>
+  <rect x="455" y="357" width="299" height="26" rx="8" fill="#f7f9fc"/>
+  <text x="605" y="375" text-anchor="middle" class="small">If gate passes, continue to physical Runner</text>
+
+  <!-- LANE 2: deployment regression -->
+  <rect x="40" y="385" width="1360" height="230" rx="22" fill="#fff6e8" stroke="#ead1a8" stroke-width="1.5"/>
+  <text class="laneTitle" x="65" y="418">2. U-Boot deployment regression: QEMU virt</text>
+  <text class="laneSub" x="65" y="440">Separate check of the upload mechanism — not necessarily run for every LLM-generated program.</text>
+  <g>
+    <rect class="manual" x="70" y="470" width="237" height="110" rx="13"/>
+    <text class="cardTitle" x="89" y="501">QEMU-specific test ELF</text>
+    <text class="cardBody" x="89" y="527">Cortex-A15 + virt UART</text>
+    <text class="cardBody" x="89" y="547">HELLO fixture (not Pi ELF)</text>
+  </g>
+  <path class="regArrow" d="M308 525 H343"/>
+  <g>
+    <rect class="manual" x="354" y="470" width="268" height="110" rx="13"/>
+    <text class="cardTitle" x="373" y="501">QEMU virt + U-Boot</text>
+    <text class="cardBody" x="373" y="527">Boots qemu_arm_defconfig</text>
+    <text class="cardBody" x="373" y="547">Serial via TCP / pseudo-TTY</text>
+  </g>
+  <path class="regArrow" d="M623 525 H657"/>
+  <g>
+    <rect class="manual" x="668" y="470" width="316" height="110" rx="13"/>
+    <text class="cardTitle" x="687" y="501">YMODEM + bootelf</text>
+    <text class="cardBody" x="687" y="527">Transfer ELF → RAM → execute</text>
+    <text class="cardBody" x="687" y="547">Manual procedure already worked</text>
+  </g>
+  <path class="regArrow" d="M985 525 H1019"/>
+  <g>
+    <rect class="planned" x="1030" y="470" width="330" height="110" rx="13"/>
+    <text class="cardTitle" x="1049" y="501">Automated regression</text>
+    <text class="cardBody" x="1049" y="527">Check output, timeout, cleanup</text>
+    <text class="cardBody" x="1049" y="547">Reusable Python U-Boot uploader</text>
+  </g>
+  <!-- link to physical runner (avoid wires across lanes) -->
+  <path class="plannedArrow" d="M1195 581 V640 H235 V753"/>
+  <rect x="456" y="626" width="532" height="27" rx="9" fill="#f7f9fc"/>
+  <text x="722" y="645" text-anchor="middle" class="small">Reuse tested YMODEM/upload logic in the physical Runner (planned)</text>
+
+  <!-- LANE 3: hardware -->
+  <rect x="40" y="672" width="1360" height="241" rx="22" fill="#eaf5ef" stroke="#b6d8c5" stroke-width="1.5"/>
+  <text class="laneTitle" x="65" y="707">3. Physical hardware-in-the-loop: final authority for GPIO behavior</text>
+  <text class="laneSub" x="65" y="729">Runs on real hardware; measures actual electrical transitions instead of assuming UART output is correct.</text>
+  <g>
+    <rect class="planned" x="70" y="758" width="260" height="112" rx="13"/>
+    <text class="cardTitle" x="89" y="788">Python Runner / uploader</text>
+    <text class="cardBody" x="89" y="814">Reset + send Pi-compatible ELF</text>
+    <text class="cardBody" x="89" y="834">via physical USB-to-UART</text>
+  </g>
+  <path class="plannedArrow" d="M331 814 H365"/>
+  <g>
+    <rect class="manual" x="376" y="758" width="275" height="112" rx="13"/>
+    <text class="cardTitle" x="395" y="788">Real Raspberry Pi Zero W</text>
+    <text class="cardBody" x="395" y="814">U-Boot loady → bootelf</text>
+    <text class="cardBody" x="395" y="834">Manual LED demo worked</text>
+  </g>
+  <path class="plannedArrow" d="M652 814 H688"/>
+  <g>
+    <rect class="planned" x="699" y="758" width="290" height="112" rx="13"/>
+    <text class="cardTitle" x="718" y="788">FPGA logic analyzer</text>
+    <text class="cardBody" x="718" y="814">Samples real GPIO transitions</text>
+    <text class="cardBody" x="718" y="834">Outputs timestamped trace</text>
+  </g>
+  <path class="plannedArrow" d="M990 814 H1026"/>
+  <g>
+    <rect class="planned" x="1037" y="758" width="323" height="112" rx="13"/>
+    <text class="cardTitle" x="1056" y="788">Evaluation + AI feedback</text>
+    <text class="cardBody" x="1056" y="814">Compare captured vs expected</text>
+    <text class="cardBody" x="1056" y="834">waveforms; request code revision</text>
+  </g>
+
+  <rect x="40" y="937" width="1360" height="48" rx="13" fill="#ffffff" stroke="#dbe4ee"/>
+  <text x="62" y="957" font-size="14" font-weight="700">Key distinction</text>
+  <text x="62" y="974" class="small">raspi0 = program execution check  •  virt + U-Boot = deployment protocol check  •  Physical Pi + FPGA = actual electrical behavior check</text>
+</svg>
