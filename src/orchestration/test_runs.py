@@ -112,6 +112,35 @@ class RunFolderTests(RunsTestCase):
                      {'creator': '!!', 'description': 'x'}, {'creator': 'adelin', 'description': '?'}):
             self.assertEqual(self.client.post('/chats', json=body).status_code, 422, body)
 
+    def test_chat_list_includes_run_status_for_the_sidebar(self):
+        chat = self.start_run()
+        listed = {item['id']: item for item in self.client.get('/chats').json()['chats']}
+        summary = listed[chat['id']]['run']
+        self.assertEqual(summary['creator'], 'adelin')
+        self.assertEqual(summary['status'], 'new')
+        self.assertEqual(summary['turns'], 0)
+
+    def test_repo_endpoint_reports_the_push_branch(self):
+        with patch.object(runs, 'current_branch', return_value='feature/demo'),                 patch.object(runs, 'remote_ref', return_value='origin/feature/demo'):
+            self.assertEqual(self.client.get('/repo').json(), {'branch': 'feature/demo', 'remote': 'origin/feature/demo'})
+        with patch.object(runs, 'current_branch', return_value=None):
+            self.assertEqual(self.client.get('/repo').json(), {'branch': None, 'remote': None})
+
+    def test_chat_and_run_lists_include_push_state(self):
+        chat = self.start_run()
+        fake = {'branch': 'main', 'remote': 'origin/main', 'states': {chat['run_name']: 'changed'}}
+        with patch.object(runs, 'push_states', return_value=fake):
+            listed = {item['id']: item for item in self.client.get('/chats').json()['chats']}
+            self.assertEqual(listed[chat['id']]['run']['push_state'], 'changed')
+            [run] = [r for r in self.client.get('/runs').json()['runs'] if r['run_id'] == chat['run_name']]
+            self.assertEqual(run['push_state'], 'changed')
+
+    def test_push_note_is_validated_by_the_api(self):
+        chat = self.start_run()
+        response = self.client.post(f"/runs/{chat['run_name']}/push",
+                                    json={'creator': 'adelin', 'note': 'x' * (runs.MAX_NOTE_CHARS + 1)})
+        self.assertEqual(response.status_code, 422)
+
     def test_run_folder_records_everything(self):
         chat = self.start_run()
         name = chat['run_name']
@@ -427,6 +456,70 @@ class GitSharingTests(unittest.TestCase):
         self.assertNotIn('CONFLICT', merge.stdout)
         self.assertEqual(sorted(run['run_id'] for run in runs.list_runs(laptop / 'runs')),
                          sorted([on_branch, on_main]))
+
+    def test_push_adds_an_optional_note_to_the_fixed_commit_message(self):
+        laptop = self.laptop('adelin-laptop')
+        name = self.make_run(laptop, 'adelin', 'uart hello', 5)
+        result = runs.push_run(name, 'adelin', root=laptop / 'runs', repo=laptop, note='  UART verified in QEMU ')
+        self.assertEqual(result['message'], f'run: {name} — UART verified in QEMU')
+        self.assertEqual(git(self.remote, 'log', '-1', '--format=%s', 'main').strip(),
+                         f'run: {name} — UART verified in QEMU')
+
+    def test_push_refuses_bad_notes_before_touching_git(self):
+        laptop = self.laptop('adelin-laptop')
+        name = self.make_run(laptop, 'adelin', 'uart hello', 5)
+        with self.assertRaisesRegex(runs.RunError, 'one line'):
+            runs.push_run(name, 'adelin', root=laptop / 'runs', repo=laptop, note='first\nsecond')
+        with self.assertRaisesRegex(runs.RunError, 'under'):
+            runs.push_run(name, 'adelin', root=laptop / 'runs', repo=laptop, note='x' * (runs.MAX_NOTE_CHARS + 1))
+        self.assertEqual(git(laptop, 'status', '--porcelain', '--', 'runs').strip()[:2], '??')  # nothing staged
+
+    def states(self, laptop):
+        runs.forget_push_states()
+        return runs.push_states(root=laptop / 'runs', repo=laptop)
+
+    def test_push_state_follows_the_run_through_push_and_new_work(self):
+        laptop = self.laptop('adelin-laptop')
+        name = self.make_run(laptop, 'adelin', 'uart hello', 5)
+        result = self.states(laptop)
+        self.assertEqual((result['branch'], result['remote']), ('main', 'origin/main'))
+        self.assertEqual(result['states'], {name: 'not_pushed'})
+        runs.push_run(name, 'adelin', root=laptop / 'runs', repo=laptop)
+        self.assertEqual(self.states(laptop)['states'], {name: 'pushed'})     # cache cleared by the push too
+        (laptop / 'runs' / name / 'workspace' / 'main.c').write_text('// edited' + chr(10))
+        self.assertEqual(self.states(laptop)['states'], {name: 'changed'})    # tracked file modified
+        git(laptop, 'checkout', '--', f'runs/{name}/workspace/main.c')
+        (laptop / 'runs' / name / 'results' / 'plot.txt').write_text('new result')
+        self.assertEqual(self.states(laptop)['states'], {name: 'changed'})    # new untracked file
+        (laptop / 'runs' / name / 'results' / 'plot.txt').unlink()
+        self.assertEqual(self.states(laptop)['states'], {name: 'pushed'})
+
+    def test_push_state_of_pulled_runs_and_branches_without_a_remote(self):
+        adelin, ben = self.laptop('adelin-laptop'), self.laptop('ben-laptop')
+        name = self.make_run(adelin, 'adelin', 'uart hello', 5)
+        runs.push_run(name, 'adelin', root=adelin / 'runs', repo=adelin)
+        git(ben, 'pull')
+        self.assertEqual(self.states(ben)['states'], {name: 'pushed'})        # pulled runs are on GitHub
+        git(ben, 'switch', '-c', 'feature/local-only')
+        result = self.states(ben)
+        self.assertIsNone(result['remote'])
+        self.assertEqual(result['states'], {name: 'not_pushed'})              # not on this branch on GitHub
+
+    def test_push_state_outside_a_git_repository_is_not_pushed(self):
+        folder = self.root / 'no-repo'
+        runs.create_run('adelin', 'demo', chat_id='c', model='m', root=folder / 'runs')
+        runs.forget_push_states()
+        self.assertEqual(runs.push_states(root=folder / 'runs', repo=folder)['states'],
+                         {name: 'not_pushed' for name in [r['run_id'] for r in runs.list_runs(folder / 'runs')]})
+
+    def test_current_branch(self):
+        laptop = self.laptop('adelin-laptop')
+        self.assertEqual(runs.current_branch(laptop), 'main')
+        git(laptop, 'switch', '-c', 'feature/experiment')
+        self.assertEqual(runs.current_branch(laptop), 'feature/experiment')
+        git(laptop, 'switch', '--detach')
+        self.assertIsNone(runs.current_branch(laptop))
+        self.assertIsNone(runs.current_branch(self.root / 'not-a-repo'))
 
     def test_push_refuses_unsafe_runs(self):
         laptop = self.laptop('adelin-laptop')

@@ -1,4 +1,4 @@
-import type { ActiveRun, ChatSummary, Conversation, PushResult, RunInfo, StreamEvent } from './workflow';
+import type { ActiveRun, ChatSummary, Conversation, PushResult, RepoInfo, RunInfo, StreamEvent } from './workflow';
 
 // HTTP chunks can split a JSON line or even a UTF-8 character anywhere.
 export async function readEvents(
@@ -94,9 +94,20 @@ export async function continueRun(runId: string, creator: string, description?: 
   return response.json();
 }
 
-/** Commit only this run's folder on the current branch and push it to GitHub. */
-export async function pushRun(runId: string, creator: string): Promise<PushResult> {
-  const response = await postJson(`/api/runs/${encodeURIComponent(runId)}/push`, { creator });
+/**
+ * Commit only this run's folder on the current branch and push it to GitHub.
+ * The commit message is fixed ("run: <run>"); an optional one-line note is appended.
+ */
+export async function pushRun(runId: string, creator: string, note?: string): Promise<PushResult> {
+  const response = await postJson(`/api/runs/${encodeURIComponent(runId)}/push`,
+    { creator, ...(note?.trim() ? { note: note.trim() } : {}) });
+  await requireSuccess(response);
+  return response.json();
+}
+
+/** The git branch Push commits to (null when git is not on a branch). */
+export async function getRepo(): Promise<RepoInfo> {
+  const response = await fetch('/api/repo');
   await requireSuccess(response);
   return response.json();
 }

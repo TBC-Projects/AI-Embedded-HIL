@@ -289,6 +289,8 @@ class ContinueRunRequest(BaseModel):
 
 class PushRunRequest(BaseModel):
     creator: str = Field(min_length=1, max_length=60)
+    # Optional one-line note added to the fixed commit message: "run: <run> — <note>".
+    note: str | None = Field(default=None, max_length=run_history.MAX_NOTE_CHARS)
 
 
 @app.get("/health")
@@ -296,10 +298,33 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/repo")
+async def repo_info():
+    """The git branch that Push commits to (null if not on a branch), and whether it is on GitHub."""
+    branch = await asyncio.to_thread(run_history.current_branch)
+    remote = await asyncio.to_thread(run_history.remote_ref, branch, run_history.REPO_ROOT)
+    return {"branch": branch, "remote": remote}
+
+
+def with_run_summary(chat: dict, states: dict) -> dict:
+    """Add the run.json fields the sidebar shows (creator, status, turns, pushed or not) to a chat."""
+    name = chat.get("run_name")
+    if not name:
+        return {**chat, "run": None}
+    try:
+        info = run_history.read_run(name)
+    except (run_history.RunError, OSError, ValueError):
+        return {**chat, "run": None}
+    return {**chat, "run": {**{key: info.get(key) for key in
+                               ("creator", "status", "turns", "created_at", "updated_at", "continued_from")},
+                            "push_state": states.get(name)}}
+
+
 @app.get("/chats")
 async def list_chats():
     await sync_with_runs()
-    return {"chats": get_store().list_chats(),
+    states = (await asyncio.to_thread(run_history.push_states))["states"]
+    return {"chats": [with_run_summary(chat, states) for chat in get_store().list_chats()],
             "active_run": {"run_id": active_run_id, "chat_id": active_chat_id}
             if active_run is not None and not active_run.done() else None}
 
@@ -399,12 +424,14 @@ async def list_runs():
     """Every run in runs/ on this computer: yours and the ones pulled from GitHub."""
     await sync_with_runs()
     store, running = get_store(), active_run_name()
+    states = (await asyncio.to_thread(run_history.push_states))["states"]
     runs = []
     for info in run_history.list_runs():
         chat = store.chat_for_run(info["run_id"])
         runs.append({**info, "local_chat_id": chat["id"] if chat else None,
                      "origin": chat["origin"] if chat else None,
-                     "active": info["run_id"] == running})
+                     "active": info["run_id"] == running,
+                     "push_state": states.get(info["run_id"])})
     return {"runs": runs}
 
 
@@ -456,7 +483,7 @@ async def push_run(name: str, request: PushRunRequest):
     if name == active_run_name():
         raise HTTPException(status_code=409, detail="This run is still working. Push it after it finishes.")
     try:
-        return await asyncio.to_thread(run_history.push_run, name, request.creator)
+        return await asyncio.to_thread(run_history.push_run, name, request.creator, note=request.note)
     except run_history.RunError as error:
         raise run_error(error) from error
 

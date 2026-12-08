@@ -27,6 +27,35 @@ export interface ChatSummary {
   run_name?: string | null;
   /** 'local' = started on this computer; 'pulled' = came from GitHub, read-only. */
   origin?: 'local' | 'pulled';
+  /** Fields from the run's run.json, for the sidebar (null for chats made before run folders). */
+  run?: RunSummary | null;
+}
+
+/** new | running | completed | stopped | failed | interrupted */
+export type RunStatus = string;
+
+export interface RunSummary {
+  creator: string;
+  status: RunStatus;
+  turns: number;
+  created_at: string;
+  updated_at: string;
+  continued_from: string | null;
+  push_state?: PushState | null;
+}
+
+/**
+ * Whether a run folder is on GitHub, on the branch Push goes to:
+ * 'pushed' = identical there; 'changed' = there, but this computer has newer files;
+ * 'not_pushed' = not there at all. Missing when git could not answer.
+ */
+export type PushState = 'pushed' | 'changed' | 'not_pushed';
+
+export interface RepoInfo {
+  /** The branch Push commits to; null when git is not on a branch. */
+  branch: string | null;
+  /** "origin/<branch>" when that branch exists on GitHub; null before its first push. */
+  remote?: string | null;
 }
 
 /** One run folder in runs/, from its run.json. Yours or pulled from GitHub. */
@@ -45,12 +74,15 @@ export interface RunInfo {
   local_chat_id: string | null;
   origin: 'local' | 'pulled' | null;
   active: boolean;
+  push_state?: PushState | null;
 }
 
 export interface PushResult {
   run_id: string;
   branch: string;
   committed: boolean;
+  /** The commit message used, e.g. "run: <run> — <note>" (null when nothing changed). */
+  message?: string | null;
 }
 
 export interface ChatRun {
