@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -38,6 +39,8 @@ MAX_FILE_BYTES = 5 * 1024 * 1024     # a single file larger than this is not pus
 MAX_RUN_BYTES = 20 * 1024 * 1024     # a whole run larger than this is not pushed
 SECRET_PATTERN = re.compile(r"(?:AIza|AQ\.)[A-Za-z0-9_.-]{20,}")
 GIT_TIMEOUT_S = 120
+MAX_NOTE_CHARS = 120                 # optional note added to the "run: <run>" commit message
+PUSH_STATE_CACHE_S = 2.0             # the sidebar asks every few seconds; git answers are reused briefly
 
 
 class RunError(ValueError):
@@ -246,10 +249,97 @@ def _git(args: list[str], repo: Path) -> subprocess.CompletedProcess:
                           timeout=GIT_TIMEOUT_S, env=env)
 
 
-def push_run(name: str, creator: str, root: Path | None = None, repo: Path | None = None) -> dict:
+def current_branch(repo: Path | None = None) -> str | None:
+    """The branch a push would go to, or None when git is unavailable or HEAD is detached."""
+    try:
+        result = _git(["rev-parse", "--abbrev-ref", "HEAD"], repo or REPO_ROOT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    branch = result.stdout.strip()
+    return branch if result.returncode == 0 and branch and branch != "HEAD" else None
+
+
+def remote_ref(branch: str | None, repo: Path) -> str | None:
+    """origin/<branch> if that branch exists on GitHub (as of the last fetch or push)."""
+    if not branch:
+        return None
+    try:
+        found = _git(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], repo)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return f"origin/{branch}" if found.returncode == 0 else None
+
+
+_push_cache: dict = {"key": None, "at": 0.0, "value": None}
+
+
+def push_states(root: Path | None = None, repo: Path | None = None) -> dict:
+    """Whether each run folder is on GitHub, on the branch Push goes to.
+
+    Returns {"branch", "remote", "states": {run: "pushed" | "changed" | "not_pushed"}}.
+    "changed" means the folder is on GitHub but this computer has newer or different files
+    (for example new turns). Without a remote branch every run is "not_pushed". If git
+    cannot answer, "states" is empty and the dashboard shows nothing.
+    """
+    root, repo = root or RUNS_ROOT, repo or REPO_ROOT
+    key = (str(root), str(repo))
+    if _push_cache["key"] == key and time.monotonic() - _push_cache["at"] < PUSH_STATE_CACHE_S:
+        return _push_cache["value"]
+    names = [info["run_id"] for info in list_runs(root)]
+    branch = current_branch(repo)
+    result = {"branch": branch, "remote": None, "states": {}}
+    try:
+        prefix = root.resolve().relative_to(repo.resolve()).as_posix()
+        ref = remote_ref(branch, repo)
+        result["remote"] = ref
+        on_remote: set[str] = set()
+        differing: set[str] = set()
+        if ref:
+            listed = _git(["ls-tree", "-z", "-d", "--name-only", f"{ref}:{prefix}"], repo)
+            on_remote = set(filter(None, listed.stdout.split("\0"))) if listed.returncode == 0 else set()
+            changed = _git(["diff", "-z", "--name-only", ref, "--", prefix], repo)
+            if changed.returncode != 0:
+                raise RunError(changed.stderr)
+            untracked = _git(["ls-files", "-z", "--others", "--exclude-standard", "--", prefix], repo)
+            for path in [*changed.stdout.split("\0"), *untracked.stdout.split("\0")]:
+                parts = path[len(prefix) + 1:].split("/", 1) if path.startswith(prefix + "/") else []
+                if parts:
+                    differing.add(parts[0])
+        result["states"] = {name: "not_pushed" if name not in on_remote
+                            else "changed" if name in differing else "pushed" for name in names}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result["states"] = {}
+    _push_cache.update(key=key, at=time.monotonic(), value=result)
+    return result
+
+
+def forget_push_states() -> None:
+    """Called after a push so the next answer reflects it immediately."""
+    _push_cache.update(key=None, value=None)
+
+
+def clean_note(note: str | None) -> str:
+    """An optional one-line note typed when pushing; it is added to the fixed commit message."""
+    note = (note or "").strip()
+    if "\n" in note or "\r" in note:
+        raise RunError("Keep the commit note on one line.")
+    if len(note) > MAX_NOTE_CHARS:
+        raise RunError(f"Keep the commit note under {MAX_NOTE_CHARS} characters.")
+    return note
+
+
+def commit_message(name: str, note: str | None = None) -> str:
+    """Always starts with 'run: <run>' so run commits are easy to find in git log."""
+    note = clean_note(note)
+    return f"run: {name} — {note}" if note else f"run: {name}"
+
+
+def push_run(name: str, creator: str, root: Path | None = None, repo: Path | None = None,
+             note: str | None = None) -> dict:
     """Commit only this run's folder on the current branch and push it to GitHub."""
     root = root or RUNS_ROOT
     repo = repo or REPO_ROOT
+    message = commit_message(name, note)
     folder = check_pushable(name, creator, root)
     relative = folder.resolve().relative_to(repo.resolve()).as_posix()
     steps = []
@@ -269,11 +359,13 @@ def push_run(name: str, creator: str, root: Path | None = None, repo: Path | Non
     changed = run(["diff", "--cached", "--quiet", "--", relative], allow_fail=True).returncode != 0
     if changed:
         # --only commits just this folder, even if other files are staged.
-        run(["commit", "--only", "-m", f"run: {name}", "--", relative])
+        run(["commit", "--only", "-m", message, "--", relative])
     pushed = run(["push", "origin", f"HEAD:refs/heads/{branch}"], allow_fail=True)
     if pushed.returncode != 0:
         # Someone pushed first: put our run commit on top of theirs, then push again.
         # Run folders never overlap, so this cannot conflict.
         run(["pull", "--rebase", "--autostash", "origin", branch])
         run(["push", "origin", f"HEAD:refs/heads/{branch}"])
-    return {"run_id": name, "branch": branch, "committed": changed, "steps": steps}
+    forget_push_states()
+    return {"run_id": name, "branch": branch, "committed": changed,
+            "message": message if changed else None, "steps": steps}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { adoptChat, continueRun, createChat, deleteChat, getChat, listChats, listRuns, pushRun, readEvents, stopTask, streamTask } from './backendWorkflow';
+import { adoptChat, continueRun, createChat, deleteChat, getChat, getRepo, listChats, listRuns, pushRun, readEvents, stopTask, streamTask } from './backendWorkflow';
 import { mergeConversation } from './chatState';
 import type { Conversation, StreamEvent } from './workflow';
 
@@ -92,11 +92,17 @@ test('runs API lists, continues and pushes a run', async t => {
   await continueRun('alex_20261130-1405_demo', 'Ben');
   await continueRun('alex_20261130-1405_demo', 'Ben', 'second try');
   await pushRun('ben_20261130-1500_demo-cont', 'Ben');
+  await pushRun('ben_20261130-1500_demo-cont', 'Ben', '  uart verified ');
+  await pushRun('ben_20261130-1500_demo-cont', 'Ben', '   ');
+  await getRepo();
   assert.deepEqual(requests, [
     ['/api/runs', 'GET', null],
     ['/api/runs/alex_20261130-1405_demo/continue', 'POST', { creator: 'Ben' }],
     ['/api/runs/alex_20261130-1405_demo/continue', 'POST', { creator: 'Ben', description: 'second try' }],
     ['/api/runs/ben_20261130-1500_demo-cont/push', 'POST', { creator: 'Ben' }],
+    ['/api/runs/ben_20261130-1500_demo-cont/push', 'POST', { creator: 'Ben', note: 'uart verified' }],
+    ['/api/runs/ben_20261130-1500_demo-cont/push', 'POST', { creator: 'Ben' }],   // blank note is not sent
+    ['/api/repo', 'GET', null],
   ]);
 });
 

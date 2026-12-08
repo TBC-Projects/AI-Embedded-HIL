@@ -1,107 +1,178 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import { adoptChat, continueRun, createChat, deleteChat, getChat, listChats, listRuns, pushRun, stopTask, streamTask } from './backendWorkflow';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { adoptChat, continueRun, createChat, deleteChat, getChat, getRepo, listChats, listRuns, pushRun, stopTask, streamTask } from './backendWorkflow';
 import { mergeConversation } from './chatState';
-import type { ActiveRun, ChatSummary, Conversation, LogEntry, RunInfo } from './workflow';
+import { ContinueDialog, DeleteDialog, NewRunDialog, PushDialog } from './Dialogs';
+import { Turn } from './Turn';
+import {
+  Icon, MoreMenu, PUSH_TEXT, PushChip, StatusChip, ThemeSwitch, ToastView, dayGroup, fullTime, shortTime, statusLabel,
+  statusTone, useTheme, type MenuItem, type Toast,
+} from './ui';
+import type { ActiveRun, ChatSummary, Conversation, RepoInfo, RunInfo } from './workflow';
 
 const REFRESH_MS = 4000;   // how often the dashboard re-reads runs/ through the backend
-const example = 'Create qemu-demo/src/main.c using hil.h. Print Hello from firmware and return 0. Compile qemu-demo, then use run_qemu for 1 second. Explain the UART output. Do not flash.';
+const APP_TITLE = 'Bench / Embedded AI HIL';
+const BACKEND_COMMAND = '.venv\\Scripts\\python.exe -m uvicorn src.orchestration.main:app --host 127.0.0.1 --port 8000';
+const SUGGESTIONS = [
+  { label: 'QEMU example', text: 'Create qemu-demo/src/main.c using hil.h. Print Hello from firmware and return 0. Compile qemu-demo, then use run_qemu for 1 second. Explain the UART output. Do not flash.' },
+  { label: 'Explain the workspace', text: 'List the workspace, explore the source folders, and explain what the existing firmware does. Do not change, compile, or run anything.' },
+];
 const errorMessage = (error: unknown) => error instanceof TypeError
   ? 'Cannot reach the backend. Check that it is running on port 8000.'
   : error instanceof Error ? error.message : 'The request failed.';
 
-function ActivityLog({ entries }: { entries: LogEntry[] }) {
-  const window = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
-  useEffect(() => {
-    if (window.current && follow.current) window.current.scrollTop = window.current.scrollHeight;
-  }, [entries]);
-  return <div className="event-log" ref={window} onScroll={() => {
-    const el = window.current;
-    if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-  }} role="log" aria-label="Backend activity and QEMU UART output" aria-live="polite" aria-relevant="additions">
-    {!entries.length ? <p className="help log-empty">Waiting for backend activity…</p> : <ol>{entries.map((entry, index) =>
-      <li key={entry.id ?? `${entry.run_id}-${index}`} className={entry.source === 'QEMU UART' ? 'uart-entry' : entry.source === 'Error' ? 'error-entry' : ''}>
-        <div className="entry-meta"><time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleTimeString([], { hour12: false })}</time><span className="source">{entry.source}</span></div>
-        <p className="message">{entry.message}</p>
-        {entry.details && (entry.source === 'QEMU UART' || entry.source === 'QEMU'
-          ? <pre>{entry.details}</pre>
-          : <details><summary>Details</summary><pre>{entry.details}</pre></details>)}
-      </li>)}</ol>}
-  </div>;
+type Filter = 'all' | 'local' | 'pulled';
+type DialogState =
+  | { kind: 'new' }
+  | { kind: 'adopt'; chatId: string }
+  | { kind: 'continue'; run: { run_id: string; description: string; creator: string } }
+  | { kind: 'push'; runId: string; owner?: string }
+  | { kind: 'delete'; chatId: string; title: string; runName?: string | null };
+
+function chatStatus(chat: ChatSummary, activeRun: ActiveRun | null): string | null {
+  if (activeRun?.chat_id === chat.id) return 'running';
+  return chat.run?.status ?? null;
 }
 
-/** Name and short description are typed every time; nothing is remembered. */
-function NewRunForm({ busy, onStart, onCancel, action = 'Start run', busyAction = 'Starting…' }: {
-  busy: boolean; onStart: (creator: string, description: string) => void; onCancel: () => void;
-  action?: string; busyAction?: string;
+function Sidebar({ chats, selected, view, activeRun, repo, open, theme, onSelect, onNew, onRuns, onClose }: {
+  chats: ChatSummary[]; selected: string | null; view: 'chat' | 'runs'; activeRun: ActiveRun | null;
+  repo: RepoInfo | undefined; open: boolean; theme: ReturnType<typeof useTheme>;
+  onSelect: (id: string) => void; onNew: () => void; onRuns: () => void; onClose: () => void;
 }) {
-  const [creator, setCreator] = useState('');
-  const [description, setDescription] = useState('');
-  const ready = creator.trim() && description.trim();
-  return <form className="run-form" onSubmit={event => { event.preventDefault(); if (ready) onStart(creator.trim(), description.trim()); }}>
-    <label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="Name" maxLength={60} autoFocus required /></label>
-    <label>Short description<input value={description} onChange={event => setDescription(event.target.value)} placeholder="e.g. uart hello" maxLength={200} required /></label>
-    <p className="help">Saved as runs/name_date-time_description/</p>
-    <div className="run-form-actions"><button type="button" className="secondary" onClick={onCancel}>Cancel</button><button className="primary" disabled={!ready || busy}>{busy ? busyAction : action}</button></div>
-  </form>;
-}
-
-function RunsPanel({ runs, loading, busy, message, onRefresh, onOpen, onContinue, onPush }: {
-  runs: RunInfo[]; loading: boolean; busy: boolean; message: string;
-  onRefresh: () => void; onOpen: (chatId: string) => void;
-  onContinue: (runId: string, creator: string, description: string) => void;
-  onPush: (runId: string, creator: string) => void;
-}) {
-  // Typed for each action, never saved.
-  const [creator, setCreator] = useState('');
-  const [description, setDescription] = useState('');
-  const named = creator.trim().length > 0;
-  return <div className="runs-panel">
-    <div className="runs-intro">
-      <p>Every run in <code>runs/</code> on this computer: yours, and the ones pulled from GitHub with <code>git pull</code>. <strong>Push</strong> commits only that run's folder on your current branch. <strong>Continue</strong> makes a new run of your own with the same files and conversation; the original is never changed.</p>
-      <div className="runs-name"><label>Your name<input value={creator} onChange={event => setCreator(event.target.value)} placeholder="Name" maxLength={60} /></label>
-        <label>Description for a continued run (optional)<input value={description} onChange={event => setDescription(event.target.value)} placeholder="e.g. uart retry" maxLength={200} /></label>
-        <button type="button" className="secondary" onClick={onRefresh} disabled={loading}>{loading ? 'Loading…' : 'Refresh'}</button></div>
-      {message && <p className="runs-message" role="status">{message}</p>}
+  const [filter, setFilter] = useState<Filter>('all');
+  const counts = { all: chats.length, local: chats.filter(c => c.origin !== 'pulled').length, pulled: chats.filter(c => c.origin === 'pulled').length };
+  const shown = chats.filter(chat => filter === 'all' || (filter === 'pulled') === (chat.origin === 'pulled'));
+  const groups: Array<[string, ChatSummary[]]> = [];
+  for (const chat of shown) {
+    const label = dayGroup(chat.updated_at);
+    const group = groups.find(([name]) => name === label);
+    if (group) group[1].push(chat); else groups.push([label, [chat]]);
+  }
+  return <aside className={`sidebar ${open ? 'open' : ''}`} aria-label="Runs">
+    <div className="sidebar-top">
+      <a className="brand" href="./"><span className="logo" aria-hidden="true">▥</span>bench <small>/ embedded AI</small></a>
+      <button type="button" className="icon-button drawer-close" aria-label="Close menu" onClick={onClose}><Icon name="x" /></button>
     </div>
-    {!runs.length ? <p className="help">{loading ? 'Loading runs…' : 'No runs yet. Start one with “New run”, or pull from GitHub.'}</p>
-      : <ol className="runs-list">{runs.map(run => <li key={run.run_id} className="run-card">
-        <div><code className="run-id">{run.run_id}</code>
-          <p className="run-description">{run.description}</p>
-          <p className="help">{run.creator} · {new Date(run.created_at).toLocaleString()} · {run.active ? 'running now' : run.status} · {run.turns} turn{run.turns === 1 ? '' : 's'}
-            {run.continued_from && <> · continued from <code>{run.continued_from}</code></>}</p></div>
-        <div className="run-actions">
-          {run.local_chat_id && <button type="button" className="secondary" onClick={() => onOpen(run.local_chat_id!)}>Open</button>}
-          <button type="button" className="secondary" disabled={!named || busy} title={named ? '' : 'Enter your name first'} onClick={() => onContinue(run.run_id, creator.trim(), description.trim())}>Continue</button>
-          <button type="button" className="primary" disabled={!named || busy || run.active} title={named ? '' : 'Enter your name first'} onClick={() => onPush(run.run_id, creator.trim())}>Push</button>
-        </div>
-      </li>)}</ol>}
+    <ThemeSwitch value={theme.preference} onChange={theme.setPreference} />
+    <div className="sidebar-actions">
+      <button type="button" className="btn new-run" onClick={onNew}><Icon name="plus" />New run</button>
+      <button type="button" className={`nav-item ${view === 'runs' ? 'selected' : ''}`} onClick={onRuns} aria-current={view === 'runs' ? 'page' : undefined}>
+        <Icon name="runs" />Shared runs</button>
+    </div>
+    <div className="tabs" role="tablist" aria-label="Filter runs">
+      {(['all', 'local', 'pulled'] as const).map(name => <button key={name} type="button" role="tab" aria-selected={filter === name}
+        className={filter === name ? 'on' : ''} onClick={() => setFilter(name)}
+        title={name === 'local' ? 'Started on this computer' : name === 'pulled' ? 'Pulled from GitHub (read-only)' : undefined}>
+        {name === 'all' ? 'All' : name === 'local' ? 'Local' : 'Pulled'}<span className="count">{counts[name]}</span></button>)}
+    </div>
+    <nav className="run-list">
+      {!shown.length && <p className="empty-list">{filter === 'pulled' ? 'No pulled runs. Teammates’ runs appear after git pull.' : 'No runs yet.'}</p>}
+      {groups.map(([label, items]) => <div key={label}>
+        <p className="group-label">{label}</p>
+        {items.map(chat => {
+          const status = chatStatus(chat, activeRun);
+          const push = chat.run?.push_state;
+          const meta = [chat.run?.creator, status === 'running' ? 'running…' : shortTime(chat.updated_at),
+            chat.run ? `${chat.run.turns} turn${chat.run.turns === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
+          return <button key={chat.id} type="button" title={chat.run_name ?? 'Conversation from before run folders'}
+            className={`run-item ${selected === chat.id && view === 'chat' ? 'selected' : ''}`}
+            aria-current={selected === chat.id && view === 'chat' ? 'page' : undefined} onClick={() => onSelect(chat.id)}>
+            <span className={`dot ${statusTone(status)}`} role="img" aria-label={statusLabel(status)} />
+            <span className="run-item-text"><span className="run-item-title">{chat.title}</span><span className="run-item-meta">{meta}</span></span>
+            {chat.origin === 'pulled' ? <span className="badge">pulled</span>
+              : !chat.run_name ? <span className="badge">old</span>
+              : push && push !== 'pushed' ? <span className="badge unpushed" title={PUSH_TEXT[push].help}>{PUSH_TEXT[push].short}</span>
+              : push === 'pushed' ? <span className="pushed-mark" title={PUSH_TEXT.pushed.help}><Icon name="cloud" size={14} /><span className="sr-only">pushed</span></span>
+              : null}
+          </button>;
+        })}
+      </div>)}
+    </nav>
+    <div className="sidebar-footer">
+      <div className="branch" title={repo?.remote ? `Push commits run folders to ${repo.remote}` : 'This branch is not on GitHub yet; the first Push creates it.'}>
+        <Icon name="branch" />
+        <div><span className="branch-label">Pushes go to</span>
+          <span className="branch-line"><code className="branch-name">{repo === undefined ? '…' : repo.branch ?? 'no branch (detached)'}</code>
+            {repo?.branch && !repo.remote && <span className="badge new-branch">new</span>}</span></div>
+      </div>
+    </div>
+  </aside>;
+}
+
+function RunsView({ runs, loading, repo, offline, onOpen, onContinue, onPush }: {
+  runs: RunInfo[]; loading: boolean; repo: RepoInfo | undefined; offline: boolean;
+  onOpen: (chatId: string) => void; onContinue: (run: RunInfo) => void; onPush: (run: RunInfo) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const q = query.trim().toLowerCase();
+  const shown = runs.filter(run => !q || [run.run_id, run.description, run.creator].some(value => value.toLowerCase().includes(q)));
+  const unpushed = runs.filter(run => run.origin !== 'pulled' && run.push_state && run.push_state !== 'pushed').length;
+  return <div className="scroll"><div className="column wide">
+    <div className="note"><Icon name="info" />
+      <p><strong>Push</strong> commits only that run's folder{repo?.branch ? <> to <code className="branch-name">{repo.branch}</code></> : ''} with the message <code>run: &lt;run&gt;</code> plus your optional note. <strong>Continue</strong> copies any run, yours or a teammate's, into a new run of your own; the original never changes.
+        {unpushed > 0 && <> <strong className="unpushed-text">{unpushed} of your runs {unpushed === 1 ? 'is' : 'are'} not fully on GitHub yet.</strong></>}</p></div>
+    <input className="search" type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search runs, creators, descriptions…" aria-label="Search runs" />
+    {!shown.length ? <p className="empty-list">{loading ? 'Loading runs…' : runs.length ? 'No runs match your search.' : 'No runs yet. Start one with “New run”, or pull from GitHub.'}</p>
+      : <table className="runs-table">
+        <thead><tr><th>Run</th><th>Creator</th><th>Status</th><th>GitHub</th><th>Turns</th><th>Updated</th><th className="actions-head"><span className="sr-only">Actions</span></th></tr></thead>
+        <tbody>{shown.map(run => <tr key={run.run_id}>
+          <td data-label="Run"><span className="cell-title">{run.description}</span><code className="cell-id">{run.run_id}</code>
+            {run.continued_from && <span className="cell-sub">continued from <code>{run.continued_from}</code></span>}</td>
+          <td data-label="Creator">{run.creator}{run.origin === 'pulled' && <span className="badge">pulled</span>}</td>
+          <td data-label="Status"><StatusChip status={run.active ? 'running' : run.status} /></td>
+          <td data-label="GitHub">{run.origin !== 'pulled' && <PushChip state={run.push_state} branch={repo?.branch} />}</td>
+          <td data-label="Turns">{run.turns}</td>
+          <td data-label="Updated" title={fullTime(run.updated_at)}>{shortTime(run.updated_at)}</td>
+          <td className="row-actions">
+            {run.local_chat_id && <button type="button" className="btn small" onClick={() => onOpen(run.local_chat_id!)}>Open</button>}
+            <button type="button" className="btn small" disabled={offline} onClick={() => onContinue(run)}>{run.origin === 'pulled' ? 'Continue as mine' : 'Continue'}</button>
+            {run.origin !== 'pulled' && <button type="button" className={`btn small ${run.push_state === 'pushed' ? '' : 'primary'}`} disabled={run.active || offline}
+              title={run.active ? 'Push after the run finishes' : run.push_state === 'pushed' ? 'Already on GitHub; push again only if you changed it' : undefined}
+              onClick={() => onPush(run)}><Icon name="up" size={14} />Push</button>}
+          </td>
+        </tr>)}</tbody>
+      </table>}
+  </div></div>;
+}
+
+function OfflineBanner() {
+  return <div className="offline" role="alert">
+    <Icon name="plug" />
+    <div><strong>Can't reach the backend</strong> on 127.0.0.1:8000. Start it from the repository root, then this page reconnects by itself:
+      <code>{BACKEND_COMMAND}</code></div>
   </div>;
 }
 
 export default function App() {
+  const theme = useTheme();
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [histories, setHistories] = useState<Record<string, Conversation>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [creating, setCreating] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [activeRun, setActiveRun] = useState<ActiveRun | null>(null);
   const [view, setView] = useState<'chat' | 'runs'>('chat');
-  const [showNewRun, setShowNewRun] = useState(false);
-  const [adopting, setAdopting] = useState<'closed' | 'open' | 'saving'>('closed');
   const [runs, setRuns] = useState<RunInfo[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
-  const [runsBusy, setRunsBusy] = useState(false);
-  const [runsMessage, setRunsMessage] = useState('');
+  const [repo, setRepo] = useState<RepoInfo | undefined>(undefined);
+  const [online, setOnline] = useState(true);
+  const [drawer, setDrawer] = useState(false);
+  const [finished, setFinished] = useState<string | null>(null);   // tab title after a run ends unseen
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState('');
+  const [toast, setToast] = useState<Toast | null>(null);
   const localRun = useRef<{ id: string; chatId: string; controller: AbortController } | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
+  const textarea = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true);
   const current = selected ? histories[selected] : undefined;
+  const summary = useMemo(() => chats.find(chat => chat.id === selected), [chats, selected]);
   const task = selected ? drafts[selected] ?? '' : '';
+  const activeChat = activeRun ? chats.find(chat => chat.id === activeRun.chat_id) : undefined;
+  const runningHere = !!activeRun && activeRun.chat_id === selected;
+  const offline = !online;
 
   const loadChat = useCallback(async (id: string) => {
     const incoming = await getChat(id);
@@ -119,6 +190,26 @@ export default function App() {
     return data.chats;
   }, []);
 
+  const refreshRepo = useCallback(() => { getRepo().then(setRepo).catch(() => {}); }, []);
+
+  /** After a failed request: is the backend down, or did just that request fail? */
+  const checkBackend = useCallback(async () => {
+    try { setOnline((await fetch('/api/health')).ok); }
+    catch { setOnline(false); }
+  }, []);
+
+  const wasOffline = useRef(false);
+  useEffect(() => {
+    if (offline) { wasOffline.current = true; return; }
+    if (wasOffline.current) {
+      wasOffline.current = false;
+      setError('');
+      setToast({ tone: 'ok', title: 'Backend reconnected' });
+      refreshRepo();
+      refreshList().then(list => { setSelected(current => current ?? list[0]?.id ?? null); }).catch(() => {});
+    }
+  }, [offline, refreshList, refreshRepo]);
+
   useEffect(() => {
     let mounted = true;
     listChats().then(data => {
@@ -126,20 +217,20 @@ export default function App() {
       setChats(data.chats); setActiveRun(data.active_run);
       const saved = localStorage.getItem('bench-chat');
       setSelected(data.chats.some(chat => chat.id === saved) ? saved : data.chats[0]?.id ?? null);
-    }).catch(error => { if (mounted) setError(errorMessage(error)); })
+    }).catch(error => { if (mounted) { setError(errorMessage(error)); void checkBackend(); } })
       .finally(() => { if (mounted) setLoading(false); });
+    refreshRepo();
     return () => {
       mounted = false;
       const run = localRun.current;
       localRun.current = null;
       run?.controller.abort();
     };
-  }, []);
+  }, [refreshRepo, checkBackend]);
 
   useEffect(() => {
     if (!selected) return;
     localStorage.setItem('bench-chat', selected);
-    setAdopting('closed');
     follow.current = true;
     loadChat(selected).catch(error => setError(errorMessage(error)));
   }, [selected, loadChat]);
@@ -153,12 +244,14 @@ export default function App() {
     const sync = () => {
       if (document.hidden) return;
       refreshList().then(list => {
+        setOnline(true);
         const chat = selected ? list.find(item => item.id === selected) : undefined;
         const changed = chat && lastSeen.current[chat.id] !== chat.updated_at;
         if (chat) lastSeen.current[chat.id] = chat.updated_at;
         if (chat && !localRun.current && (changed || activeRun)) loadChat(chat.id).catch(() => {});
-      }).catch(() => {});
+      }).catch(() => void checkBackend());
       if (viewRef.current === 'runs') listRuns().then(setRuns).catch(() => {});
+      refreshRepo();   // the branch changes when someone runs git switch in a terminal
     };
     const interval = setInterval(sync, activeRun ? 2000 : REFRESH_MS);
     window.addEventListener('focus', sync);
@@ -168,85 +261,132 @@ export default function App() {
       window.removeEventListener('focus', sync);
       document.removeEventListener('visibilitychange', sync);
     };
-  }, [activeRun, selected, refreshList, loadChat]);
+  }, [activeRun, selected, refreshList, loadChat, refreshRepo, checkBackend]);
+
+  // The tab title shows a running run, and that it finished while you were in another tab.
+  useEffect(() => {
+    if (activeRun) document.title = `● Running · ${activeChat?.title ?? 'run'} — bench`;
+    else if (finished) document.title = `✓ ${finished} — bench`;
+    else document.title = APP_TITLE;
+  }, [activeRun, activeChat?.title, finished]);
+  useEffect(() => {
+    const seen = () => { if (!document.hidden) setFinished(null); };
+    document.addEventListener('visibilitychange', seen);
+    window.addEventListener('focus', seen);
+    return () => { document.removeEventListener('visibilitychange', seen); window.removeEventListener('focus', seen); };
+  }, []);
 
   useEffect(() => {
     const el = transcript.current;
     if (el && follow.current) el.scrollTop = el.scrollHeight;
   }, [current]);
 
+  // The composer grows with its text, up to a limit.
+  useEffect(() => {
+    const el = textarea.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+  }, [task, selected]);
+
+  // Close the slide-out sidebar with Escape, and when the window grows past the phone layout.
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setDrawer(false); };
+    const wide = window.matchMedia('(min-width: 901px)');
+    const onWide = () => { if (wide.matches) setDrawer(false); };
+    document.addEventListener('keydown', onKey);
+    wide.addEventListener('change', onWide);
+    return () => { document.removeEventListener('keydown', onKey); wide.removeEventListener('change', onWide); };
+  }, [drawer]);
+
+  function openDialog(next: DialogState) { setDrawer(false); setDialog(next); setDialogError(''); setDialogBusy(false); }
+  const closeDialog = useCallback(() => { setDialog(null); setDialogError(''); setDialogBusy(false); }, []);
+  const closeToast = useCallback(() => setToast(null), []);
+
+  /** Run a dialog's action: errors stay in the dialog so nothing typed is lost. */
+  async function fromDialog(action: () => Promise<void>) {
+    setDialogBusy(true); setDialogError('');
+    try { await action(); closeDialog(); }
+    catch (error) { setDialogError(errorMessage(error)); setDialogBusy(false); }
+  }
+
   function showConversation(chat: Conversation) {
     setHistories(previous => ({ ...previous, [chat.id]: chat }));
     setChats(previous => [chat, ...previous.filter(other => other.id !== chat.id)]);
-    setSelected(chat.id); setView('chat');
-  }
-
-  async function newConversation(creator: string, description: string) {
-    if (creating) return;
-    setCreating(true); setError('');
-    try {
-      showConversation(await createChat(creator, description));
-      setShowNewRun(false);
-    } catch (error) { setError(errorMessage(error)); }
-    finally { setCreating(false); }
+    setSelected(chat.id); setView('chat'); setError(''); setDrawer(false);
   }
 
   const loadRuns = useCallback(async () => {
     setRunsLoading(true);
     try { setRuns(await listRuns()); }
-    catch (error) { setRunsMessage(errorMessage(error)); }
+    catch (error) { void checkBackend(); setToast({ tone: 'err', title: 'Could not load runs', body: errorMessage(error) }); }
     finally { setRunsLoading(false); }
-  }, []);
+  }, [checkBackend]);
 
-  function openRuns() { setView('runs'); setRunsMessage(''); void loadRuns(); }
+  function openRuns() { setView('runs'); setDrawer(false); void loadRuns(); }
 
-  async function continueSharedRun(runId: string, creator: string, description: string) {
-    setRunsBusy(true); setRunsMessage('');
-    try { showConversation(await continueRun(runId, creator, description || undefined)); }
-    catch (error) { setRunsMessage(errorMessage(error)); }
-    finally { setRunsBusy(false); }
-  }
+  const newRun = (creator: string, description: string) => fromDialog(async () => {
+    showConversation(await createChat(creator, description));
+    void refreshList();
+  });
 
-  async function pushSharedRun(runId: string, creator: string) {
-    setRunsBusy(true); setRunsMessage(`Pushing ${runId}…`);
-    try {
-      const result = await pushRun(runId, creator);
-      setRunsMessage(result.committed
-        ? `Pushed ${runId} to branch ${result.branch}. Teammates get it with git pull.`
-        : `${runId} had no new changes; branch ${result.branch} is up to date on GitHub.`);
-    } catch (error) { setRunsMessage(errorMessage(error)); }
-    finally { setRunsBusy(false); }
-  }
+  const continueShared = (runId: string, creator: string, description: string) => fromDialog(async () => {
+    const chat = await continueRun(runId, creator, description || undefined);
+    showConversation(chat);
+    setToast({ tone: 'ok', title: 'Continued as a new run', body: chat.run_name ? `runs/${chat.run_name}/` : undefined });
+    void refreshList();
+  });
 
-  async function saveAsRun(chatId: string, creator: string, description: string) {
-    setAdopting('saving'); setError('');
-    try {
-      const chat = await adoptChat(chatId, creator, description);
-      setHistories(previous => ({ ...previous, [chat.id]: chat }));
-      await refreshList();
-      setAdopting('closed');
-    } catch (error) { setError(errorMessage(error)); setAdopting('open'); }
-  }
+  const pushShared = (runId: string, creator: string, note: string) => fromDialog(async () => {
+    const result = await pushRun(runId, creator, note);
+    setToast(result.committed
+      ? { tone: 'ok', title: `Pushed to ${result.branch}`, body: `${result.message ?? runId} · teammates get it with git pull` }
+      : { tone: 'info', title: 'Already up to date', body: `${runId} had no new changes; ${result.branch} is up to date on GitHub.` });
+    void refreshList();
+    refreshRepo();
+    if (viewRef.current === 'runs') void loadRuns();
+  });
 
-  async function removeConversation(id: string) {
-    if (!window.confirm('Delete this run? Its conversation and its folder in runs/ (files, builds, logs) are deleted on this computer. If it was already pushed, git will show the deletion.')) return;
-    try {
-      await deleteChat(id);
-      setHistories(previous => { const copy = { ...previous }; delete copy[id]; return copy; });
-      const remaining = await refreshList();
-      if (selected === id) setSelected(remaining[0]?.id ?? null);
-      setError('');
-    } catch (error) { setError(errorMessage(error)); }
+  const saveAsRun = (chatId: string, creator: string, description: string) => fromDialog(async () => {
+    const chat = await adoptChat(chatId, creator, description);
+    setHistories(previous => ({ ...previous, [chat.id]: chat }));
+    await refreshList();
+    setToast({ tone: 'ok', title: 'Saved as a run', body: chat.run_name ? `runs/${chat.run_name}/` : undefined });
+  });
+
+  const removeConversation = (id: string) => fromDialog(async () => {
+    await deleteChat(id);
+    setHistories(previous => { const copy = { ...previous }; delete copy[id]; return copy; });
+    const remaining = await refreshList();
+    if (selected === id) setSelected(remaining[0]?.id ?? null);
+    setError('');
+  });
+
+  /** Tell the user a long run finished if they switched to another tab or window meanwhile. */
+  function announceFinished(title: string, outcome: string) {
+    if (!document.hidden) return;
+    setFinished(title);
+    if ('Notification' in window && Notification.permission === 'granted') {
+      const note = new Notification(`Run ${outcome === 'completed' ? 'finished' : statusLabel(outcome).toLowerCase()}: ${title}`, {
+        body: outcome === 'completed' ? 'The agent replied. Open bench to read it.' : 'Open bench to see what happened.',
+        tag: 'bench-run',
+      });
+      note.onclick = () => { window.focus(); note.close(); };
+    }
   }
 
   async function send() {
-    if (!selected || localRun.current || activeRun) return;
+    if (!selected || localRun.current || activeRun || offline) return;
     if (!task.trim()) { setError('Enter a message first.'); return; }
+    // Ask once, on a click, so the browser can notify when a long run finishes in the background.
+    if ('Notification' in window && Notification.permission === 'default') void Notification.requestPermission().catch(() => {});
     const chatId = selected;
+    const title = current?.title ?? 'run';
     const id = crypto.randomUUID();
     const controller = new AbortController();
     localRun.current = { id, chatId, controller };
-    setActiveRun({ run_id: id, chat_id: chatId }); setStopping(false); setError('');
+    setActiveRun({ run_id: id, chat_id: chatId }); setStopping(false); setError(''); setFinished(null);
     setDrafts(previous => ({ ...previous, [chatId]: '' }));
     follow.current = true;
     setHistories(previous => ({ ...previous, [chatId]: {
@@ -268,6 +408,7 @@ export default function App() {
       if (localRun.current?.id === id && !controller.signal.aborted) {
         setError(errorMessage(error));
         setDrafts(previous => ({ ...previous, [chatId]: task }));
+        void checkBackend();
       }
     } finally {
       if (localRun.current?.id === id) {
@@ -277,6 +418,7 @@ export default function App() {
         try {
           const saved = await getChat(chatId);
           setHistories(previous => ({ ...previous, [chatId]: saved }));
+          announceFinished(title, saved.runs.find(run => run.run_id === id)?.outcome ?? 'completed');
           await refreshList();
         } catch (error) { setError(errorMessage(error)); }
       }
@@ -297,58 +439,146 @@ export default function App() {
     } catch (error) { setError(errorMessage(error)); setStopping(false); }
   }
 
-  return <div className="chat-app">
-    <aside className="sidebar" aria-label="Conversations">
-      <a className="brand" href="./"><span className="brand-icon" aria-hidden="true">▥</span> bench <span>/ embedded AI</span></a>
-      {showNewRun
-        ? <NewRunForm busy={creating} onStart={newConversation} onCancel={() => setShowNewRun(false)} />
-        : <button className="new-chat" onClick={() => { setShowNewRun(true); setError(''); }} disabled={creating}>＋ New run</button>}
-      <button className={`runs-button ${view === 'runs' ? 'selected' : ''}`} onClick={openRuns}>⇅ Shared runs</button>
-      <p className="eyebrow sidebar-label">CONVERSATIONS</p>
-      <nav>{chats.map(chat => <div key={chat.id} className={`chat-row ${selected === chat.id && view === 'chat' ? 'selected' : ''}`}>
-        <button className="chat-select" title={chat.run_name ?? undefined} aria-current={selected === chat.id ? 'page' : undefined} onClick={() => { setSelected(chat.id); setView('chat'); setError(''); }}>{chat.title}{chat.run_name && <small className="chat-run-name">{chat.origin === 'pulled' ? 'from GitHub · ' : ''}{chat.run_name}</small>}</button>
-        {chat.origin !== 'pulled' && <button className="delete-chat" aria-label={`Delete ${chat.title}`} title="Delete this run and its folder" disabled={activeRun?.chat_id === chat.id} onClick={() => removeConversation(chat.id)}>×</button>}
-      </div>)}</nav>
-      <div className="sidebar-note"><strong>One folder per run</strong><p>Each run keeps its own files, builds, QEMU logs and chat in runs/. Push a run to share it; continue anyone's run.</p><span>THE BORING CLUB · HIL PROJECT</span></div>
-    </aside>
-    <main className="chat-main">
-      <header className="chat-header"><div><p className="eyebrow">{view === 'runs' ? 'SHARED RUN HISTORY' : current?.run_name ?? 'FIRMWARE WORKSPACE'}</p><h1>{view === 'runs' ? 'Shared runs' : current?.title ?? 'Write. Run. Observe.'}</h1></div><span>Local agent · physical flashing simulated</span></header>
-      {view === 'runs' ? <RunsPanel runs={runs} loading={runsLoading} busy={runsBusy} message={runsMessage} onRefresh={() => void loadRuns()}
-        onOpen={chatId => { setSelected(chatId); setView('chat'); }} onContinue={continueSharedRun} onPush={pushSharedRun} /> : <>
-      <div className="transcript" ref={transcript} onScroll={() => {
-        const el = transcript.current;
-        if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      }}>
-        {(!current || !current.runs.length) && <div className="welcome"><span aria-hidden="true">⌁</span><h2>{loading ? 'Loading conversations…' : selected ? 'What shall we build?' : 'Start a conversation.'}</h2><p>Ask the agent to inspect files, write firmware, compile it, or observe its UART output in QEMU.</p><p>Each run has its own folder in runs/ with its files, builds, QEMU logs and conversation.</p>{!selected && <button className="primary" onClick={() => setShowNewRun(true)} disabled={creating || loading}>＋ New run</button>}</div>}
-        {current?.runs.map(run => <article className="turn" key={run.run_id}>
-          <div className="user-message"><div className="message-label">YOU <time dateTime={run.created_at}>{new Date(run.created_at).toLocaleString()}</time></div><p>{run.task}</p></div>
-          <details className="run-log" open={activeRun?.run_id === run.run_id ? true : undefined}>
-            <summary>Activity log <span>{run.logs.length} entries · includes QEMU output</span></summary>
-            <ActivityLog entries={run.logs} />
-          </details>
-          {run.result ? <div className="assistant-message"><div className="message-label">BENCH AGENT <span>{run.result.model}</span></div><div className="answer"><Markdown skipHtml>{run.result.final_response}</Markdown></div></div>
-            : activeRun?.run_id !== run.run_id && <p className="help no-answer">No final reply for this turn. See the activity log for details.</p>}
-        </article>)}
-      </div>
-      <div className="composer-area">
-        {error && <p className="error" role="alert">{error}</p>}
-        {current && !current.run_name && current.origin !== 'pulled' && (adopting === 'closed'
-          ? <div className="read-only-note"><p><strong>Not a shared run yet:</strong> this conversation is from before run folders, so it has no folder in runs/ and can't be pushed or continued.</p>
-              <button type="button" className="secondary" disabled={!!activeRun} onClick={() => setAdopting('open')}>Save as a run</button></div>
-          : <div className="adopt-form"><NewRunForm busy={adopting === 'saving'} action="Save as run" busyAction="Saving…"
-              onStart={(creator, description) => void saveAsRun(current.id, creator, description)} onCancel={() => setAdopting('closed')} /></div>)}
-        {current?.origin === 'pulled' ? <div className="read-only-note">
-          <p><strong>Read-only:</strong> this run came from GitHub ({current.run_name}). To keep working on it, continue it as your own run; the original stays unchanged.</p>
-          <button type="button" className="primary" onClick={openRuns}>Continue in Shared runs</button>
-        </div> : <form className="composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-          <label className="sr-only" htmlFor="message">Message the firmware agent</label>
-          <textarea id="message" value={task} disabled={!current || !!activeRun} placeholder={selected ? 'Ask a question or request a firmware change…' : 'Create a conversation to begin…'} onChange={event => { if (selected) setDrafts(previous => ({ ...previous, [selected]: event.target.value })); }} onKeyDown={event => {
-            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void send(); }
-          }} />
-          <div className="composer-actions"><button type="button" className="example-button" disabled={!current || !!activeRun} onClick={() => { if (selected) setDrafts(previous => ({ ...previous, [selected]: example })); }}>Use QEMU example</button><div><button type="button" className="secondary" disabled={!activeRun || stopping} onClick={stop}>{stopping ? 'Stopping…' : 'Stop'}</button><button className="primary" type="submit" disabled={!current || !!activeRun || !task.trim()}>Send ↑</button></div></div>
-        </form>}
-        <p className="composer-note">Real model calls, files, builds, and QEMU. One run at a time. Saved chat history does not restore earlier file versions.</p>
-      </div></>}
+  async function copyPath(path: string) {
+    try { await navigator.clipboard.writeText(path); setToast({ tone: 'info', title: 'Copied', body: path }); }
+    catch { setToast({ tone: 'err', title: 'Could not copy', body: path }); }
+  }
+
+  const pulled = current?.origin === 'pulled';
+  const legacy = !!current && !current.run_name && !pulled;
+  const status = summary ? chatStatus(summary, activeRun) : null;
+  const pushState = summary?.run?.push_state;
+  const lastModel = current ? [...current.runs].reverse().find(run => run.result)?.result?.model : undefined;
+  const sourceOf = (chat: Conversation) => ({ run_id: chat.run_name!, description: chat.title, creator: summary?.run?.creator ?? '' });
+
+  // Header actions: buttons on wider screens, the same actions in a "⋯" menu on phones.
+  const actions: Array<MenuItem & { primary?: boolean; key: string }> = [];
+  if (current?.run_name) actions.push({ key: 'continue', label: pulled ? 'Continue as mine' : 'Continue', icon: 'continue', primary: pulled,
+    disabled: runningHere || offline, onClick: () => openDialog({ kind: 'continue', run: sourceOf(current) }) });
+  if (current?.run_name && !pulled) actions.push({ key: 'push', label: 'Push', icon: 'up', primary: pushState !== 'pushed',
+    disabled: runningHere || offline,
+    title: runningHere ? 'Push after the run finishes' : pushState === 'pushed' ? 'Already on GitHub; push again only if you changed it' : 'Commit this run folder and push it',
+    onClick: () => openDialog({ kind: 'push', runId: current.run_name!, owner: summary?.run?.creator }) });
+  if (legacy) actions.push({ key: 'adopt', label: 'Save as a run', icon: 'plus', primary: true, disabled: !!activeRun || offline,
+    onClick: () => openDialog({ kind: 'adopt', chatId: current!.id }) });
+  const menuItems: MenuItem[] = [...actions];
+  if (current?.run_name) menuItems.push({ label: 'Copy folder path', icon: 'copy', onClick: () => void copyPath(`runs/${current.run_name}/`) });
+  if (current && !pulled) menuItems.push({ label: 'Delete run', icon: 'trash', danger: true, disabled: runningHere || offline,
+    onClick: () => openDialog({ kind: 'delete', chatId: current.id, title: current.title, runName: current.run_name }) });
+
+  const menuButton = <button type="button" className="icon-button menu-button" aria-label="Open runs menu" aria-expanded={drawer} onClick={() => setDrawer(true)}>
+    <Icon name="menu" size={20} /></button>;
+  const stopButton = runningHere && <button type="button" className="btn danger" onClick={stop} disabled={stopping}>
+    <Icon name="stop" size={14} />{stopping ? 'Stopping…' : 'Stop'}</button>;
+
+  return <div className={`app ${drawer ? 'drawer-open' : ''}`}>
+    <Sidebar chats={chats} selected={selected} view={view} activeRun={activeRun} repo={repo} open={drawer} theme={theme}
+      onSelect={id => { setSelected(id); setView('chat'); setError(''); setDrawer(false); }}
+      onNew={() => openDialog({ kind: 'new' })} onRuns={openRuns} onClose={() => setDrawer(false)} />
+    {drawer && <div className="drawer-scrim" onClick={() => setDrawer(false)} aria-hidden="true" />}
+
+    <main className="main">
+      {view === 'runs' ? <>
+        <header className="header">
+          {menuButton}
+          <div className="header-text"><h1>Shared runs</h1><p className="header-sub plain">Every folder in <code>runs/</code> on this computer: yours, and ones pulled with <code>git pull</code></p></div>
+          <button type="button" className="btn" onClick={() => void loadRuns()} disabled={runsLoading}><Icon name="refresh" /><span className="label">{runsLoading ? 'Loading…' : 'Refresh'}</span></button>
+        </header>
+        {offline && <OfflineBanner />}
+        <RunsView runs={runs} loading={runsLoading} repo={repo} offline={offline}
+          onOpen={chatId => { setSelected(chatId); setView('chat'); }}
+          onContinue={run => openDialog({ kind: 'continue', run: { run_id: run.run_id, description: run.description, creator: run.creator } })}
+          onPush={run => openDialog({ kind: 'push', runId: run.run_id, owner: run.creator })} />
+      </> : <>
+        <header className="header">
+          {menuButton}
+          <div className="header-text">
+            <h1 title={current?.title}>{current?.title ?? (loading ? 'Loading…' : 'bench')}</h1>
+            {current && <div className="header-sub">
+              {status && <StatusChip status={status} />}
+              {!pulled && <PushChip state={pushState} branch={repo?.branch} />}
+              {current.run_name
+                ? <button type="button" className="path" onClick={() => void copyPath(`runs/${current.run_name}/`)} title="Copy folder path">
+                    <code>runs/{current.run_name}/</code><Icon name="copy" size={13} /></button>
+                : <span className="detail">Conversation from before run folders</span>}
+              {summary?.run?.creator && <span className="detail">by {summary.run.creator}</span>}
+              {lastModel && <span className="detail mono">{lastModel}</span>}
+            </div>}
+          </div>
+          {current && <div className="header-actions">
+            <span className="chip neutral flash-chip" title="Gemini, file writes, compilation and QEMU are real. Only flashing the Raspberry Pi is simulated.">Flash simulated</span>
+            {stopButton}
+            <span className="wide-actions">
+              {actions.map(action => <button key={action.key} type="button" className={`btn ${action.primary ? 'primary' : ''}`}
+                disabled={action.disabled} title={action.title} onClick={action.onClick}><Icon name={action.icon} />{action.label}</button>)}
+              {!pulled && <button type="button" className="icon-button" aria-label="Delete this run" title={runningHere ? 'Stop the run before deleting it' : 'Delete this run'}
+                disabled={runningHere || offline} onClick={() => openDialog({ kind: 'delete', chatId: current.id, title: current.title, runName: current.run_name })}><Icon name="trash" /></button>}
+            </span>
+            <span className="narrow-actions"><MoreMenu items={menuItems} label="Run actions" /></span>
+          </div>}
+        </header>
+        {offline && <OfflineBanner />}
+
+        <div className="scroll" ref={transcript} onScroll={() => {
+          const el = transcript.current;
+          if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}>
+          <div className="column">
+            {(!current || !current.runs.length) && <div className="welcome">
+              <span className="logo large" aria-hidden="true">▥</span>
+              <h2>{loading ? 'Loading runs…' : selected ? 'What shall we build?' : 'Start a run'}</h2>
+              <p>Ask the agent to inspect files, write firmware, compile it, or observe its UART output in QEMU. Each run keeps its files, builds, logs and conversation in its own folder in <code>runs/</code>.</p>
+              {!selected && !loading && <button type="button" className="btn primary" disabled={offline} onClick={() => openDialog({ kind: 'new' })}><Icon name="plus" />New run</button>}
+              {selected && !pulled && <div className="suggestions">{SUGGESTIONS.map(item => <button key={item.label} type="button" className="suggestion"
+                onClick={() => { setDrafts(previous => ({ ...previous, [selected]: item.text })); textarea.current?.focus(); }}>
+                <strong>{item.label}</strong><span>{item.text}</span></button>)}</div>}
+            </div>}
+            {current?.runs.map(run => <Turn key={run.run_id} run={run} live={activeRun?.run_id === run.run_id} />)}
+          </div>
+        </div>
+
+        <div className="composer-area">
+          <div className="column">
+            {error && !offline && <p className="error-banner" role="alert"><Icon name="x" size={14} />{error}</p>}
+            {pulled ? <div className="banner">
+              <p><strong>Read-only.</strong> This run came from GitHub. To keep working on it, continue it as your own run; the original stays unchanged.</p>
+              <button type="button" className="btn primary" disabled={offline} onClick={() => openDialog({ kind: 'continue', run: sourceOf(current!) })}><Icon name="continue" />Continue as mine</button>
+            </div> : legacy ? <div className="banner">
+              <p><strong>Not a shared run yet.</strong> This conversation is from before run folders, so it can't be pushed or continued until you save it as a run.</p>
+              <button type="button" className="btn" disabled={!!activeRun || offline} onClick={() => openDialog({ kind: 'adopt', chatId: current!.id })}>Save as a run</button>
+            </div> : null}
+            {!pulled && <form className="composer" onSubmit={event => { event.preventDefault(); void send(); }}>
+              <label className="sr-only" htmlFor="message">Message the firmware agent</label>
+              <textarea id="message" ref={textarea} rows={1} value={task} disabled={!current || !!activeRun || offline}
+                placeholder={offline ? 'Waiting for the backend…' : !selected ? 'Start a run to begin…' : activeRun && !runningHere ? 'Another run is working…' : current?.runs.length ? 'Ask a follow-up or request a firmware change…' : 'Ask a question or request a firmware change…'}
+                onChange={event => { if (selected) setDrafts(previous => ({ ...previous, [selected]: event.target.value })); }}
+                onKeyDown={event => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void send(); } }} />
+              <div className="composer-row">
+                {activeRun && !runningHere
+                  ? <button type="button" className="link" onClick={() => { setSelected(activeRun.chat_id); setView('chat'); }}>
+                      <span className="pulse" aria-hidden="true" />Running in “{activeChat?.title ?? 'another run'}”. One run at a time.</button>
+                  : null}
+                <span className="spacer" />
+                <span className="hint keys">Ctrl + Enter</span>
+                {runningHere
+                  ? <button type="button" className="btn danger" onClick={stop} disabled={stopping}><Icon name="stop" size={14} />{stopping ? 'Stopping…' : 'Stop'}</button>
+                  : <button className="btn primary send" type="submit" disabled={!current || !!activeRun || !task.trim() || offline} aria-label="Send"><Icon name="up" /></button>}
+              </div>
+            </form>}
+          </div>
+        </div>
+      </>}
     </main>
+
+    {dialog?.kind === 'new' && <NewRunDialog busy={dialogBusy} error={dialogError} onClose={closeDialog} onSubmit={newRun} />}
+    {dialog?.kind === 'adopt' && <NewRunDialog busy={dialogBusy} error={dialogError} onClose={closeDialog} title="Save as a run" action="Save as run"
+      when={current ? new Date(current.created_at) : undefined} onSubmit={(creator, description) => saveAsRun(dialog.chatId, creator, description)} />}
+    {dialog?.kind === 'continue' && <ContinueDialog source={dialog.run} busy={dialogBusy} error={dialogError} onClose={closeDialog}
+      onSubmit={(creator, description) => continueShared(dialog.run.run_id, creator, description)} />}
+    {dialog?.kind === 'push' && <PushDialog runId={dialog.runId} owner={dialog.owner} branch={repo?.branch ?? null} busy={dialogBusy} error={dialogError}
+      onClose={closeDialog} onSubmit={(creator, note) => pushShared(dialog.runId, creator, note)} />}
+    {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} runName={dialog.runName} busy={dialogBusy} error={dialogError}
+      onClose={closeDialog} onConfirm={() => removeConversation(dialog.chatId)} />}
+    <ToastView toast={toast} onClose={closeToast} />
   </div>;
 }

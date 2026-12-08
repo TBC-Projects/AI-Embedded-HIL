@@ -2,10 +2,22 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101716" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0e1013" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="description" content="Embedded AI firmware workspace with live agent logs, compilation, and QEMU UART observations." />
     <title>Bench / Embedded AI HIL</title>
+    <script>
+      // Pick the theme before the first paint so the page never flashes the wrong colours.
+      // Same rule as useTheme() in src/ui.tsx: a saved choice, otherwise the device setting.
+      (function () {
+        var saved = null;
+        try { saved = localStorage.getItem('bench-theme'); } catch (e) {}
+        var light = saved === 'light' || (saved !== 'dark' && window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+        document.documentElement.dataset.theme = light ? 'light' : 'dark';
+        if (light) document.querySelector('meta[name="theme-color"]').setAttribute('content', '#f6f7f9');
+      })();
+    </script>
   </head>
   <body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
 </html>

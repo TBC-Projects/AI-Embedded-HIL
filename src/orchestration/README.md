@@ -107,9 +107,11 @@ runs/name_20261130-1405_distributed-system/
   results/            plots and experiment outputs you add yourself
 ```
 
-**Share a run:** in **Shared runs**, type your name and click **Push**. The backend
-commits only that run's folder (`git commit --only runs/<run>`) with the message
-`run: <run>` on your current branch and pushes it; if someone pushed first, it
+**Share a run:** click **Push** (in the run's header or in **Shared runs**), type your
+name and, optionally, a one-line commit note. The backend commits only that run's folder
+(`git commit --only runs/<run>`) with the fixed message `run: <run>`, or
+`run: <run> — <note>` with a note (at most 120 characters; no AI is involved), on your
+current branch and pushes it; if someone pushed first, it
 rebases and pushes again. It refuses to push someone else's run, a run that is
 still working, a file that looks like an API key, a file over 5 MB, or a run over
 20 MB. Teammates get it with `git pull`. Pushing uses your normal git login.
@@ -155,7 +157,14 @@ Runs API:
   `local_chat_id` and `origin` (`local` or `pulled`). Like `GET /chats`, it syncs first.
 - `GET /runs/{run}`: `run.json` plus its turns from `conversation.jsonl`.
 - `POST /runs/{run}/continue` `{"creator": "...", "description": "optional"}`.
-- `POST /runs/{run}/push` `{"creator": "..."}`.
+- `POST /runs/{run}/push` `{"creator": "...", "note": "optional one-line note"}`; returns
+  `branch`, `committed`, and the commit `message` used.
+- `GET /repo`: `{"branch": "...", "remote": "origin/..."}`: the branch Push commits to (null
+  when HEAD is detached) and its remote-tracking branch (null before the branch's first push).
+- `GET /chats` (in each chat's `run`) and `GET /runs` include `push_state`: `pushed`,
+  `changed` (on GitHub but this computer has different or new files) or `not_pushed`,
+  compared with `origin/<current branch>` as of the last fetch or push. Missing if git
+  cannot answer. Computed with three git commands and reused for 2 seconds.
 - `POST /chats/{id}/adopt` `{"creator": "...", "description": "..."}`: save a
   conversation from before run folders as a run.
 
@@ -186,7 +195,8 @@ context to Gemini and may use more tokens.
 
 API endpoints:
 
-- `GET /chats`: sidebar list and the current active run, if any.
+- `GET /chats`: sidebar list and the current active run, if any. Each chat with a run
+  folder includes `run` (creator, status, turns, timestamps, continued_from from run.json).
 - `POST /chats` `{"creator": "...", "description": "..."}`: start a new run and its
   chat; returns its `id` and `run_name`. Both fields are required.
 - `GET /chats/{id}`: saved turns, logs, and answers.
